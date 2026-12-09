@@ -21,7 +21,11 @@
     if (group.id !== loaded) {
       loaded = group.id
       envDraft = { ...(group.env ?? {}) }
-      untrack(() => rev++)
+      untrack(() => {
+        rev++
+        // 그룹을 열 때 실행 중인 서비스가 있으면 통합 로그부터 보여 준다 (열어 둔 뒤 시작·중지해도 탭은 그대로)
+        tab = running > 0 ? 'logs' : 'info'
+      })
     }
   })
   const envDirty = $derived(JSON.stringify(envDraft) !== JSON.stringify(group.env ?? {}))

@@ -75,6 +75,10 @@ export interface Backend {
   /** 실행 중인 서비스를 멈추고 설치를 시작한다 (성공하면 앱이 끝나고 다시 켜진다) */
   updateInstall(): Promise<void>
   onUpdateProgress(cb: (p: UpdateProgress) => void): Promise<() => void>
+  /** 앱을 `--update`로 실행했으면(바탕화면의 '업데이트' 바로가기) true. 한 번 가져가면 지워진다. */
+  updateTakeRequest(): Promise<boolean>
+  /** 이미 떠 있는 앱을 `--update`로 다시 실행했을 때 */
+  onUpdateRequested(cb: () => void): Promise<() => void>
 }
 
 export function errorMessage(e: unknown): string {
@@ -156,6 +160,8 @@ async function createTauriBackend(): Promise<Backend> {
     updateDownload: () => call('update_download'),
     updateInstall: () => call('update_install'),
     onUpdateProgress: (cb) => listen<UpdateProgress>('update://progress', (e) => cb(e.payload)),
+    updateTakeRequest: () => call('update_take_request'),
+    onUpdateRequested: (cb) => listen('update://requested', () => cb()),
   }
 }
 

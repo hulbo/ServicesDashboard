@@ -8,7 +8,7 @@ import { applyImport, type ImportItem, type PresetItem } from './importing'
 import { LogStore } from './logstore'
 import type { AppInfo, AppSettings, FontFamily, FontSettings, GitRepo, Group, LogBatch, PortOwner, Preset, RuntimeInfo, ScanResult, Service, ServiceStatus, StartError, Workspace } from './types'
 import { isActive } from './types'
-import { UPDATE_CHECK_INTERVAL_MS, UPDATE_FIRST_CHECK_MS, installQuestion, type UpdateStatus } from './update'
+import { UPDATE_CHECK_INTERVAL_MS, UPDATE_FIRST_CHECK_MS, installQuestion, latestMessage, type UpdateStatus } from './update'
 
 export type Selection = { kind: 'service' | 'group' | 'preset'; id: string } | { kind: 'workspace' | 'import' | 'runtimes' | 'settings' | 'branches' }
 
@@ -150,6 +150,9 @@ class AppState {
     } catch (e) {
       this.toast('error', `설정을 읽지 못했습니다: ${errorMessage(e)}`)
     }
+    // 바탕화면의 '업데이트' 바로가기(--update)로 켰거나, 떠 있는 앱을 그 바로가기로 다시 실행했을 때
+    await this.backend.onUpdateRequested(() => void this.handleUpdateRequest())
+    void this.handleUpdateRequest()
     // 새 버전 확인 (미리보기는 설정 화면에서 직접 확인할 때만)
     if (!this.backend.isMock) {
       setTimeout(() => this.autoCheckUpdate(), UPDATE_FIRST_CHECK_MS)
@@ -179,6 +182,24 @@ class AppState {
         this.update = prev.phase === 'available' ? prev : { phase: 'error', error }
       }
     }
+  }
+
+  /** '업데이트' 바로가기 요청이 있으면 한 번만 처리한다 (시작할 때와 이벤트가 겹쳐도 한 번) */
+  private async handleUpdateRequest() {
+    try {
+      if (await this.backend.updateTakeRequest()) await this.updateNow()
+    } catch (e) {
+      this.toast('error', errorMessage(e))
+    }
+  }
+
+  /** 지금 새 버전을 확인하고, 있으면 설치할지 묻는다. 이미 최신이면 그렇다고 알린다. */
+  async updateNow() {
+    // 자동 확인이 돌고 있으면 끝날 때까지 기다린다
+    for (let i = 0; i < 150 && this.update.phase === 'checking'; i++) await new Promise((r) => setTimeout(r, 200))
+    await this.checkUpdate(true)
+    if (this.update.phase === 'available') await this.installUpdate()
+    else if (this.update.phase === 'latest') this.toast('success', latestMessage(this.info?.version))
   }
 
   /** 새 버전을 받아 설치한다. 실행 중인 서비스는 멈추고, 앱은 꺼졌다가 새 버전으로 다시 켜진다. */

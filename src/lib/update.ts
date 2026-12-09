@@ -43,6 +43,11 @@ export function installQuestion(version: string, running: number): string {
   return lines.join('\n')
 }
 
+/** '업데이트' 바로가기로 확인했는데 이미 최신일 때 알림 */
+export function latestMessage(version: string | undefined): string {
+  return version ? `최신 버전입니다 (v${version}).` : '최신 버전입니다.'
+}
+
 /** 이 버전의 릴리스 페이지 */
 export function releaseUrl(version: string): string {
   return `https://github.com/hulbo/ServicesDashboard/releases/tag/v${version}`

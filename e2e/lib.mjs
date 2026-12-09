@@ -35,19 +35,26 @@ const freePort = () =>
     })
   })
 
-function hideWindow(pid) {
-  if (process.env.SD_SHOW) return
-  const script = path.join(REPO, 'e2e', 'win.ps1')
+/** PowerShell 스크립트를 실행해 출력을 돌려준다 (pwsh가 없으면 Windows PowerShell) */
+function runPowerShell(script, args) {
   for (const shell of ['pwsh', 'powershell']) {
     try {
-      const out = execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, String(pid)]).toString().trim()
-      if (!out.includes('iconic=True')) console.log(`    (시험 창 최소화 실패: ${out})`)
-      return
+      return execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args]).toString().trim()
     } catch (e) {
       if (e.code === 'ENOENT') continue
-      console.log(`    (시험 창 최소화 실패: ${String(e.message).split(/\r?\n/)[0]})`)
-      return
+      throw e
     }
+  }
+  throw new Error('PowerShell을 찾지 못했습니다')
+}
+
+function hideWindow(pid) {
+  if (process.env.SD_SHOW) return
+  try {
+    const out = runPowerShell(path.join(REPO, 'e2e', 'win.ps1'), [String(pid)])
+    if (!out.includes('iconic=True')) console.log(`    (시험 창 최소화 실패: ${out})`)
+  } catch (e) {
+    console.log(`    (시험 창 최소화 실패: ${String(e.message).split(/\r?\n/)[0]})`)
   }
 }
 
@@ -243,6 +250,17 @@ class App {
     return (await this.invoke('logs_get', { id })).map((l) => l.text)
   }
 
+  /** 지금 떠 있는 알림(toast) 글자 */
+  toasts() {
+    return this.evaluate(`[...document.querySelectorAll('.toast')].map(t => t.textContent.trim())`)
+  }
+
+  /** 이 앱 프로세스의 창 제목들 (네이티브 대화상자 확인용, 숨은 창 제외) */
+  windowTitles() {
+    const out = runPowerShell(path.join(REPO, 'e2e', 'titles.ps1'), [String(this.pid)])
+    return out ? out.split(/\r?\n/).filter(Boolean) : []
+  }
+
   /** 서비스를 모두 멈추고 앱을 끈다 */
   async quit() {
     if (this.proc.exitCode === null) {
@@ -345,10 +363,10 @@ export function createSuite(name) {
     },
 
     /** 앱을 띄우고 CDP로 연결한다 */
-    async launch({ exe = process.env.SD_EXE || RELEASE_EXE, env = {} } = {}) {
+    async launch({ exe = process.env.SD_EXE || RELEASE_EXE, env = {}, args = [] } = {}) {
       if (!fs.existsSync(exe)) throw new Error(`앱 실행 파일이 없습니다: ${exe}\n먼저 빌드하세요 (e2e/README.md).`)
       const port = await freePort()
-      const proc = spawn(exe, [], {
+      const proc = spawn(exe, args, {
         env: {
           ...process.env,
           SERVICES_DASHBOARD_HOME: home,

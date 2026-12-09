@@ -138,6 +138,31 @@ app = await t.launch({ exe, env })
 check('다시 켬 (자동 확인 끔)', await app.waitFor(app.ui(`document.querySelectorAll('.list .row').length >= 1`), 30000))
 await sleep(8000)
 check('자동 확인을 끄면 요청하지 않음', hits === 0 && (await barText()) === '', `요청 ${hits}번`)
+await app.quit()
+
+// 9) '업데이트' 바로가기(--update)로 켜면 자동 확인을 꺼 두어도 바로 확인한다 — 이미 최신이면 알림
+mode = 'same'
+hits = 0
+app = await t.launch({ exe, env, args: ['--update'] })
+check(
+  '--update, 이미 최신: "최신 버전입니다" 알림',
+  await app.waitFor(async () => (await app.toasts()).some((m) => m.includes(`최신 버전입니다 (v${current})`)), 15000),
+  `${JSON.stringify(await app.toasts())}, 요청 ${hits}번`,
+)
+check('--update 요청은 한 번만 처리', (await app.invoke('update_take_request')) === false)
+await app.quit()
+
+// 10) 새 버전이 있으면 바로 설치할지 묻는다 (묻는 창이 뜬 것까지만 보고, 설치하지 않고 끈다)
+mode = 'new'
+hits = 0
+app = await t.launch({ exe, env, args: ['--update'] })
+const t1 = Date.now()
+check(`--update, 새 버전: 상태 표시줄에 "v${NEW} 업데이트"`, await app.waitFor(async () => (await barText()) === `v${NEW} 업데이트`, 15000), `${((Date.now() - t1) / 1000).toFixed(1)}초`)
+let titles = []
+const asked = await app.waitFor(async () => (titles = app.windowTitles()).includes('업데이트'), 8000, 400)
+check('--update, 새 버전: 설치할지 묻는 창', asked, JSON.stringify(titles))
+check('묻는 동안은 받지 않음', !hits || (await barText()) === `v${NEW} 업데이트`)
+await app.quit()
 
 server.close()
 await t.finish()

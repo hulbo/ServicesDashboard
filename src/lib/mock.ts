@@ -527,5 +527,7 @@ export function createMockBackend(): Backend {
       progressListeners.add(cb)
       return () => progressListeners.delete(cb)
     },
+    updateTakeRequest: async () => false,
+    onUpdateRequested: async () => () => {},
   }
 }

@@ -34,16 +34,20 @@ const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 pub fn run() {
     let mut builder = tauri::Builder::default();
     // 두 번째로 실행하면 새 창 대신 이미 떠 있는 창을 앞으로 가져온다 (첫 번째로 등록해야 한다).
+    // '업데이트' 바로가기(--update)로 다시 실행했으면 떠 있는 앱이 업데이트를 확인한다.
     // SERVICES_DASHBOARD_HOME으로 설정 폴더를 따로 쓰는 실행(테스트·휴대용)은 설정이 겹치지 않으므로 따로 띄운다.
     if !store::Store::uses_custom_base_dir() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| shell::show_main(app)));
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            shell::show_main(app);
+            update::on_second_instance(app, &args);
+        }));
     }
     let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(update::UpdateState::default())
+        .manage(update::UpdateState::from_args(std::env::args()))
         .on_window_event(shell::on_window_event)
         .setup(|app| {
             let store = Store::open(Store::default_base_dir())?;
@@ -132,6 +136,7 @@ pub fn run() {
             update::update_check,
             update::update_download,
             update::update_install,
+            update::update_take_request,
         ])
         .build(tauri::generate_context!())
         .expect("Services Dashboard를 시작할 수 없습니다");

@@ -9,18 +9,22 @@
 
   let { preset }: { preset: Preset } = $props()
 
-  let tab = $state<'services' | 'logs'>('services')
+  const members = $derived(preset.services.filter((id) => app.workspace.services.some((s) => s.id === id)))
+  const running = $derived(members.filter((id) => isActive(app.statuses[id]?.state)).length)
+  /** 프리셋을 열 때 실행 중인 서비스가 있으면 통합 로그부터 보여 준다 (열어 둔 뒤 시작·중지해도 탭은 그대로) */
+  const firstTab = () => untrack(() => (running > 0 ? 'logs' : 'services'))
+
+  let tab = $state<'services' | 'logs'>(firstTab())
   let picked = $state<string[]>(untrack(() => [...preset.services]))
   let loaded = untrack(() => preset.id)
   $effect.pre(() => {
     if (preset.id !== loaded) {
       loaded = preset.id
       picked = [...preset.services]
+      tab = firstTab()
     }
   })
 
-  const members = $derived(preset.services.filter((id) => app.workspace.services.some((s) => s.id === id)))
-  const running = $derived(members.filter((id) => isActive(app.statuses[id]?.state)).length)
   const dirty = $derived(JSON.stringify([...picked].sort()) !== JSON.stringify([...preset.services].sort()))
   /** 그룹별로 묶은 서비스 목록 (체크리스트용) */
   const sections = $derived([

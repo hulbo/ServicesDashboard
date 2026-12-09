@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { installQuestion, progressPercent, releaseUrl, statusbarLabel } from './update'
+import { installQuestion, latestMessage, progressPercent, releaseUrl, statusbarLabel } from './update'
 
 const info = { version: '0.1.11', currentVersion: '0.1.10', notes: null }
 
@@ -27,5 +27,12 @@ describe('업데이트 표시', () => {
 
   it('릴리스 페이지 주소', () => {
     expect(releaseUrl('0.1.11')).toBe('https://github.com/hulbo/ServicesDashboard/releases/tag/v0.1.11')
+  })
+})
+
+describe('업데이트 바로가기', () => {
+  it('이미 최신이면 현재 버전과 함께 알림', () => {
+    expect(latestMessage('0.1.13')).toBe('최신 버전입니다 (v0.1.13).')
+    expect(latestMessage(undefined)).toBe('최신 버전입니다.')
   })
 })
