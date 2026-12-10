@@ -139,6 +139,95 @@ pub fn spring_main_classes(module_dir: &Path) -> Vec<String> {
     found
 }
 
+/// 소스에서 찾은 테스트 클래스
+#[derive(Debug, Clone)]
+pub struct TestClass {
+    pub fqn: String,
+    pub path: PathBuf,
+    /// 파일을 마지막으로 고친 때 (Unix ms)
+    pub modified: Option<u64>,
+}
+
+/// 테스트 메서드·클래스임을 나타내는 어노테이션 (JUnit 4/5, Spring Boot)
+const TEST_ANNOTATIONS: [&str; 6] = ["Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate", "SpringBootTest"];
+
+/// `@name`이 다른 어노테이션의 앞부분이 아닌 온전한 이름으로 있는지 (`@Test`는 `@TestConfiguration`과 다르다)
+fn has_annotation(text: &str, name: &str) -> bool {
+    let pat = format!("@{name}");
+    text.match_indices(&pat).any(|(i, _)| {
+        let after = text[i + pat.len()..].chars().next();
+        !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// 파일 이름과 같은 이름의 (추상이 아닌) 클래스가 테스트를 담고 있는지.
+/// IntelliJ가 클래스 옆에 실행 버튼을 보여 주는 경우와 같게, 테스트 어노테이션이 있는 클래스를 고른다.
+pub fn is_test_class(text: &str, class: &str) -> bool {
+    if !TEST_ANNOTATIONS.iter().any(|a| has_annotation(text, a)) {
+        return false;
+    }
+    let decl = format!("class {class}");
+    text.match_indices(&decl).any(|(i, _)| {
+        let before_ok = i == 0 || !text[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after = text[i + decl.len()..].chars().next();
+        let after_ok = !after.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let line_start = text[..i].rfind('\n').map_or(0, |n| n + 1);
+        before_ok && after_ok && !text[line_start..i].split_whitespace().any(|w| w == "abstract")
+    })
+}
+
+/// 모듈의 테스트 소스(`src/test/java`, `src/test/kotlin`)에서 테스트 클래스를 찾는다.
+/// `budget`은 이번 스캔 전체에서 더 읽을 수 있는 파일 수다 (아주 큰 저장소에서 스캔이 끝없이 길어지지 않게).
+pub fn test_classes(module_dir: &Path, budget: &mut usize) -> Vec<TestClass> {
+    let mut found = Vec::new();
+    let mut stack: Vec<PathBuf> =
+        ["java", "kotlin"].iter().map(|l| module_dir.join("src").join("test").join(l)).filter(|d| d.is_dir()).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(class) = name.strip_suffix(".java").or_else(|| name.strip_suffix(".kt")) else { continue };
+            if *budget == 0 {
+                return found;
+            }
+            *budget -= 1;
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.len() > 512 * 1024 {
+                continue;
+            }
+            let Some(text) = read_text(&path) else { continue };
+            if !is_test_class(&text, class) {
+                continue;
+            }
+            let package = text
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("package "))
+                .map(|p| p.trim_end_matches(';').trim().to_string());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            found.push(TestClass {
+                fqn: match package {
+                    Some(p) if !p.is_empty() => format!("{p}.{class}"),
+                    _ => class.to_string(),
+                },
+                path,
+                modified,
+            });
+        }
+    }
+    found
+}
+
 /// `application-<프로파일>.yml` 파일 이름과 `on-profile:` 값에서 프로파일 후보를 모은다.
 pub fn spring_profiles(module_dir: &Path) -> Vec<String> {
     let res = module_dir.join("src").join("main").join("resources");

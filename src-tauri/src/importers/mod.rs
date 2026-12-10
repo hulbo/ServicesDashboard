@@ -3,6 +3,7 @@
 //! - IntelliJ 실행 구성: `.run/*.run.xml`, `.idea/runConfigurations/*.xml`, `.idea/workspace.xml`
 //! - `package.json` scripts
 //! - Spring Boot 모듈 (Gradle `settings.gradle` / Maven `pom.xml`)
+//! - 테스트 클래스 (`src/test`): IntelliJ 구성이 아직 없어도 클래스 옆 실행 버튼과 같은 구성을 만든다
 //!
 //! 원본 파일은 읽기만 한다.
 
@@ -34,6 +35,8 @@ pub enum SourceKind {
     Maven,
     Vscode,
     Shared,
+    /// 소스에서 찾은 테스트 클래스
+    Test,
 }
 
 /// 원본의 복합 구성(IntelliJ Compound, VS Code compounds, 공유 파일 프리셋)
@@ -79,6 +82,9 @@ pub struct Candidate {
     pub recommended: bool,
     pub command: Option<String>,
     pub command_error: Option<String>,
+    /// 원본 파일을 마지막으로 고친 때 (Unix ms, 테스트 클래스 후보)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +118,7 @@ impl Candidate {
             recommended: false,
             command: None,
             command_error: None,
+            modified: None,
         }
     }
 
@@ -139,6 +146,8 @@ impl Candidate {
                 s.main_class.clone().unwrap_or_default()
             )),
             ServiceKind::Npm => s.cwd.as_ref().map(|c| format!("npm|{}", c.to_lowercase().trim_end_matches('/'))),
+            ServiceKind::Gradle => s.gradle.as_ref().and_then(gradle_test_target),
+            ServiceKind::Maven => s.maven.as_ref().and_then(maven_test_target),
             _ => None,
         }
     }
@@ -166,6 +175,7 @@ pub fn scan(root: &Path, ctx: &ScanContext) -> Result<ScanResult, String> {
         .collect();
     let mut scanned = scanners::npm(&project);
     scanned.extend(scanners::spring(&project, ctx));
+    scanned.extend(scanners::tests(&project));
     scanned.retain(|c| match c.target() {
         Some(t) => !covered.contains(&t) && !t.rsplit_once('|').is_some_and(|(m, _)| covered_modules.contains(m)),
         None => true,
@@ -218,6 +228,31 @@ pub fn scan(root: &Path, ctx: &ScanContext) -> Result<ScanResult, String> {
         .collect();
 
     Ok(ScanResult { suggested_var: util::var_name_for(&root), root: root_str, candidates, presets, warnings })
+}
+
+/// 테스트 클래스 하나를 실행하는 Gradle 구성이면 `gradle-test|모듈|클래스` (IntelliJ: `:apps:api:test --tests "a.B"`)
+fn gradle_test_target(g: &crate::model::GradleOpts) -> Option<String> {
+    let unquote = |v: &str| v.trim_matches(|c| c == '"' || c == '\'').to_string();
+    let filters: Vec<String> =
+        g.tasks.iter().enumerate().filter(|(_, t)| *t == "--tests").filter_map(|(i, _)| g.tasks.get(i + 1)).map(|v| unquote(v)).collect();
+    let [class] = filters.as_slice() else { return None };
+    let tasks: Vec<&String> = g.tasks.iter().filter(|t| !t.starts_with('-') && unquote(t) != *class).collect();
+    let [task] = tasks.as_slice() else { return None };
+    let module = match task.rsplit_once(':') {
+        Some((m, "test")) => m.to_string(),
+        None if task.as_str() == "test" => g.project.clone().unwrap_or_default(),
+        _ => return None,
+    };
+    Some(format!("gradle-test|{module}|{class}"))
+}
+
+/// 테스트 클래스 하나를 실행하는 Maven 구성이면 `maven-test|모듈|클래스`
+fn maven_test_target(m: &crate::model::MavenOpts) -> Option<String> {
+    if m.goals != ["test"] {
+        return None;
+    }
+    let class = m.options.iter().find_map(|o| o.strip_prefix("-Dtest="))?;
+    Some(format!("maven-test|{}|{class}", m.module.clone().unwrap_or_default()))
 }
 
 /// 후보의 실제 실행 명령을 미리 계산한다 (오류도 그대로 보여 준다).

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyImport, importedKeys, initialItems, mergeImported, uniqueName, withVar } from './importing'
+import { applyImport, importedKeys, initialItems, matchesQuery, mergeImported, modifiedLabel, testOwners, testTarget, uniqueName, withVar } from './importing'
 import type { Candidate, ScanResult, Service, Workspace } from './types'
 
 const root = 'C:/Project/shop'
@@ -169,5 +169,71 @@ describe('mergeImported', () => {
   it('uniqueName', () => {
     expect(uniqueName('a', new Set(['a', 'a (2)']))).toBe('a (3)')
     expect(uniqueName('b', new Set(['a']))).toBe('b')
+  })
+})
+
+describe('테스트 클래스 후보', () => {
+  const gradleTest = (tasks: string[], project?: string) => ({ id: 'x', name: 'x', type: 'gradle', gradle: { tasks, project } }) as Service
+
+  it('IntelliJ 구성(따옴표 있음)과 소스에서 찾은 후보를 같은 테스트로 본다', () => {
+    const fromIntellij = testTarget(gradleTest([':apps:api:test', '--tests', '"com.example.mig.MigTest"']))
+    const scanned = testTarget(gradleTest([':apps:api:test', '--tests', 'com.example.mig.MigTest']))
+    expect(fromIntellij).toBe('gradle-test|:apps:api|com.example.mig.MigTest')
+    expect(scanned).toBe(fromIntellij)
+    // 프로젝트 경로를 따로 적은 형태도 같다
+    expect(testTarget(gradleTest(['test', '--tests', 'com.example.mig.MigTest'], ':apps:api'))).toBe(fromIntellij)
+    expect(testTarget(gradleTest([':test', '--tests', 'RootTest']))).toBe('gradle-test||RootTest')
+  })
+
+  it('테스트 클래스 하나를 실행하는 구성만 대상이 있다', () => {
+    expect(testTarget(gradleTest([':apps:api:build']))).toBeNull()
+    expect(testTarget(gradleTest([':apps:api:test', '--tests', 'a.B', '--tests', 'a.C']))).toBeNull()
+    expect(testTarget(gradleTest([':apps:api:clean', ':apps:api:test', '--tests', 'a.B']))).toBeNull()
+    expect(testTarget({ id: 'x', name: 'x', type: 'npm' } as Service)).toBeNull()
+    const mvn = { id: 'x', name: 'x', type: 'maven', maven: { module: 'batch', goals: ['test'], options: ['-Dtest=a.JobTest'] } } as Service
+    expect(testTarget(mvn)).toBe('maven-test|batch|a.JobTest')
+    expect(testTarget({ ...mvn, maven: { ...mvn.maven, goals: ['verify'] } })).toBeNull()
+  })
+
+  it('이 프로젝트에서 같은 테스트를 실행하는 서비스 이름 (다른 프로젝트에서 가져온 것은 빼고, 직접 만든 것은 넣는다)', () => {
+    const ws = {
+      id: 'w',
+      name: 'w',
+      groups: [],
+      services: [
+        { ...gradleTest([':apps:api:test', '--tests', '"a.MigTest"']), name: '이관', source: { kind: 'intellij', root: 'c:\\project\\shop\\', key: 'k', origin: '' } },
+        { ...gradleTest([':apps:api:test', '--tests', 'a.OtherTest']), name: '다른 곳', source: { kind: 'intellij', root: 'C:/Project/other', key: 'k2', origin: '' } },
+        { ...gradleTest([':apps:api:test', '--tests', 'a.HandTest']), name: '직접 만든 것' },
+      ],
+    } as unknown as Workspace
+    const owners = testOwners(ws, root)
+    expect(owners.get('gradle-test|:apps:api|a.MigTest')).toBe('이관')
+    expect(owners.has('gradle-test|:apps:api|a.OtherTest')).toBe(false)
+    expect(owners.get('gradle-test|:apps:api|a.HandTest')).toBe('직접 만든 것')
+  })
+
+  it('목록 찾기: 이름·출처·명령, 띄어 쓰면 모두 포함, 대소문자 무시', () => {
+    const c = cand('test:gradle::apps:api#a.mig.MigOrdersTest', { name: 'MigOrdersTest', type: 'gradle' }, {
+      source: 'test',
+      origin: 'apps/api/src/test/java/a/mig/MigOrdersTest.java',
+      command: 'gradlew.bat :apps:api:test --tests a.mig.MigOrdersTest',
+    })
+    const item = { candidate: c, selected: false, name: 'MigOrdersTest', group: '' }
+    expect(matchesQuery(item, '')).toBe(true)
+    expect(matchesQuery(item, 'orders')).toBe(true)
+    expect(matchesQuery(item, 'apps/api mig')).toBe(true)
+    expect(matchesQuery(item, ':apps:api:test')).toBe(true)
+    expect(matchesQuery(item, 'orders users')).toBe(false)
+    // 화면에서 바꾼 이름으로도 찾는다
+    expect(matchesQuery({ ...item, name: '주문 이관' }, '주문')).toBe(true)
+  })
+
+  it('고친 때를 짧게', () => {
+    const now = new Date(2026, 11, 10, 12, 0).getTime()
+    expect(modifiedLabel(now - 20_000, now)).toBe('방금')
+    expect(modifiedLabel(now - 12 * 60_000, now)).toBe('12분 전')
+    expect(modifiedLabel(now - 3 * 3_600_000, now)).toBe('3시간 전')
+    expect(modifiedLabel(now - 5 * 86_400_000, now)).toBe('5일 전')
+    expect(modifiedLabel(new Date(2026, 10, 2, 9, 0).getTime(), now)).toBe('2026-11-02')
   })
 })

@@ -511,3 +511,93 @@ fn scan_real_project() {
         }
     }
 }
+
+fn touch_at(root: &Path, rel: &str, secs_ago: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+    fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(t).unwrap();
+}
+
+#[test]
+fn test_class_detection() {
+    use util::is_test_class;
+    assert!(is_test_class("package a;\n@SpringBootTest\npublic class MigTest {\n}", "MigTest"));
+    assert!(is_test_class("class KtTest {\n    @Test fun ok() {}\n}", "KtTest"));
+    assert!(is_test_class("public class P {\n  @ParameterizedTest\n  void x() {}\n}", "P"));
+    // 다른 어노테이션의 앞부분(@TestConfiguration)은 테스트가 아니다
+    assert!(!is_test_class("@TestConfiguration\npublic class TestConfig {}", "TestConfig"));
+    // 추상 클래스는 실행할 수 없다
+    assert!(!is_test_class("public abstract class BaseTest {\n  @Test void x() {}\n}", "BaseTest"));
+    // 파일 이름과 같은 클래스가 있어야 한다
+    assert!(!is_test_class("class MigTestHelper {\n  @Test void x() {}\n}", "MigTest"));
+    assert!(!is_test_class("class Util {}", "Util"));
+}
+
+/// IntelliJ에서 한 번도 실행하지 않은 테스트 클래스도 후보가 되고, IntelliJ 구성이 있는 테스트는 겹치지 않는다
+#[test]
+fn test_classes_become_candidates() {
+    let f = gradle_fixture();
+    let r = f.root.as_path();
+    let mig = "apps/api/src/test/java/com/example/mig";
+    write(r, &format!("{mig}/OldMigTest.java"), "package com.example.mig;\n@SpringBootTest\npublic class OldMigTest {\n}\n");
+    write(r, &format!("{mig}/NewMigTest.java"), "package com.example.mig;\n\n@SpringBootTest(properties = {\"a=b\"})\npublic class NewMigTest {\n  @Test void run() {}\n}\n");
+    write(r, &format!("{mig}/CoveredTest.java"), "package com.example.mig;\npublic class CoveredTest { @Test void x() {} }\n");
+    write(r, &format!("{mig}/BaseMigTest.java"), "package com.example.mig;\npublic abstract class BaseMigTest { @Test void x() {} }\n");
+    write(r, "apps/api/src/test/java/com/example/TestConfig.java", "package com.example;\n@TestConfiguration\npublic class TestConfig {}\n");
+    write(r, "apps/admin/src/test/kotlin/com/example/admin/AdminKtTest.kt", "package com.example.admin\n\nclass AdminKtTest {\n    @Test fun ok() {}\n}\n");
+    write(r, "src/test/java/RootTest.java", "public class RootTest { @Test void x() {} }\n");
+    touch_at(r, &format!("{mig}/OldMigTest.java"), 86_400 * 30);
+    touch_at(r, "apps/admin/src/test/kotlin/com/example/admin/AdminKtTest.kt", 86_400 * 2);
+    touch_at(r, "src/test/java/RootTest.java", 86_400 * 3);
+    write(
+        r,
+        ".run/covered.run.xml",
+        r#"<component name="ProjectRunConfigurationManager"><configuration name="covered" type="GradleRunConfiguration" factoryName="Gradle">
+  <ExternalSystemSettings>
+    <option name="externalProjectPath" value="$PROJECT_DIR$" />
+    <option name="taskNames"><list><option value=":apps:api:test" /><option value="--tests" /><option value="&quot;com.example.mig.CoveredTest&quot;" /></list></option>
+  </ExternalSystemSettings>
+</configuration></component>"#,
+    );
+
+    let result = f.scan();
+    let tests: Vec<&Candidate> = result.candidates.iter().filter(|c| c.source == SourceKind::Test).collect();
+    let names: Vec<&str> = tests.iter().map(|c| c.service.name.as_str()).collect();
+    // 최근에 고친 파일이 앞에 온다. 추상 클래스·@TestConfiguration·IntelliJ 구성이 있는 테스트는 빠진다.
+    assert_eq!(names, ["NewMigTest", "AdminKtTest", "RootTest", "OldMigTest"]);
+
+    let new = tests[0];
+    assert_eq!(new.service.kind, ServiceKind::Gradle);
+    assert_eq!(new.service.gradle.as_ref().unwrap().tasks, [":apps:api:test", "--tests", "com.example.mig.NewMigTest"]);
+    assert_eq!(new.key, "test:gradle::apps:api#com.example.mig.NewMigTest");
+    assert_eq!(new.origin, format!("{mig}/NewMigTest.java"));
+    assert!(!new.recommended, "테스트 클래스는 기본으로 고르지 않는다");
+    assert!(new.modified.is_some());
+    let cmd = new.command.as_deref().unwrap_or_else(|| panic!("{:?}", new.command_error));
+    assert!(cmd.contains(":apps:api:test --tests com.example.mig.NewMigTest"), "{cmd}");
+    // 루트 프로젝트의 테스트는 :test로 (하위 프로젝트 test까지 돌지 않게)
+    assert_eq!(by_name(&result, "RootTest").service.gradle.as_ref().unwrap().tasks, [":test", "--tests", "RootTest"]);
+    assert_eq!(
+        by_name(&result, "AdminKtTest").service.gradle.as_ref().unwrap().tasks,
+        [":apps:admin:test", "--tests", "com.example.admin.AdminKtTest"]
+    );
+    // IntelliJ 구성은 그대로 남는다
+    assert_eq!(by_name(&result, "covered").source, SourceKind::Intellij);
+}
+
+#[test]
+fn maven_test_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().join("mvn-tests");
+    write(&r, "pom.xml", r#"<project><artifactId>parent</artifactId><modules><module>batch</module></modules></project>"#);
+    write(&r, "batch/pom.xml", r#"<project><artifactId>batch</artifactId></project>"#);
+    write(&r, "batch/src/test/java/com/example/batch/JobTest.java", "package com.example.batch;\npublic class JobTest { @Test void x() {} }\n");
+    let init = dir.path().join("init.gradle");
+    let ctx = ScanContext { runtimes: &[], jetbrains_dirs: &[], user_home: None, gradle_init_script: &init };
+    let result = scan(&r, &ctx).unwrap();
+    let job = result.candidates.iter().find(|c| c.service.name == "JobTest").unwrap();
+    assert_eq!(job.source, SourceKind::Test);
+    assert_eq!(job.service.kind, ServiceKind::Maven);
+    let m = job.service.maven.as_ref().unwrap();
+    assert_eq!((m.module.as_deref(), m.goals.as_slice(), m.options.as_slice()), (Some("batch"), &["test".to_string()][..], &["-Dtest=com.example.batch.JobTest".to_string()][..]));
+    assert_eq!(job.target().as_deref(), Some("maven-test|batch|com.example.batch.JobTest"));
+}

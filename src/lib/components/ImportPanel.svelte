@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from '../state.svelte'
   import { errorMessage } from '../api'
-  import { findRootVar, importedKeys, initialItems, normPath, type ImportItem, type PresetItem } from '../importing'
+  import { findRootVar, importedKeys, initialItems, matchesQuery, modifiedLabel, normPath, testOwners, testTarget, type ImportItem, type PresetItem } from '../importing'
   import type { ScanResult, SourceKind } from '../types'
   import { KIND_LABELS, SOURCE_LABELS } from '../types'
   import Icon from './Icon.svelte'
@@ -17,18 +17,26 @@
   let varName = $state('')
   let showWarnings = $state(false)
   let expanded = $state<Record<string, boolean>>({})
+  /** 목록 찾기 (다시 스캔해도 그대로 둔다: 새로 만든 클래스를 같은 낱말로 바로 찾게) */
+  let query = $state('')
 
-  const ORDER: SourceKind[] = ['shared', 'intellij', 'vscode', 'npm', 'gradle', 'maven']
+  const ORDER: SourceKind[] = ['shared', 'intellij', 'vscode', 'npm', 'gradle', 'maven', 'test']
 
   const recentRoots = $derived([...new Set(app.workspace.services.map((s) => s.source?.root).filter((r): r is string => !!r))])
   // 같은 프로젝트 폴더에서 가져온 것만 '이미 있음'이다 (폴더 이름·구성 이름이 같은 다른 프로젝트와 구분)
   const existingKeys = $derived(scan ? importedKeys(app.workspace, scan.root) : new Set<string>())
+  // 이미 같은 테스트를 실행하는 서비스 (IntelliJ 구성에서 가져왔거나 직접 만든 것)
+  const owners = $derived(scan ? testOwners(app.workspace, scan.root) : new Map<string, string>())
   const sections = $derived(
-    ORDER.map((kind) => ({ kind, rows: items.map((item, index) => ({ item, index })).filter((r) => r.item.candidate.source === kind) })).filter(
-      (s) => s.rows.length > 0,
-    ),
+    ORDER.map((kind) => {
+      const all = items.map((item, index) => ({ item, index })).filter((r) => r.item.candidate.source === kind)
+      return { kind, total: all.length, rows: all.filter((r) => matchesQuery(r.item, query)) }
+    }).filter((s) => s.rows.length > 0),
   )
+  const hidden = $derived(items.length - sections.reduce((n, s) => n + s.rows.length, 0))
   const selectedCount = $derived(items.filter((i) => i.selected).length)
+  /** 찾기에 가려졌지만 선택돼 있는 후보 (가져오기에 함께 들어간다) */
+  const hiddenSelected = $derived(query ? items.filter((i) => i.selected && !matchesQuery(i, query)).length : 0)
   const groupNames = $derived([...new Set([...app.workspace.groups.map((g) => g.name), ...items.map((i) => i.group).filter(Boolean)])])
   const existingVar = $derived(scan ? findRootVar(app.workspace, scan.root) : undefined)
   const varConflict = $derived.by(() => {
@@ -67,8 +75,9 @@
     if (p) await doScan(p)
   }
 
+  /** 묶음 전체 선택: 찾기로 보이는 것만 */
   function setSection(kind: SourceKind, on: boolean) {
-    for (const i of items) if (i.candidate.source === kind) i.selected = on
+    for (const i of items) if (i.candidate.source === kind && matchesQuery(i, query)) i.selected = on
   }
 
   async function doImport() {
@@ -95,7 +104,7 @@
   <header class="head">
     <Icon name="import" size={18} />
     <h2>가져오기</h2>
-    <span class="sub">IntelliJ 실행 구성 · package.json 스크립트 · Spring Boot 모듈</span>
+    <span class="sub">IntelliJ 실행 구성 · package.json 스크립트 · Spring Boot 모듈 · 테스트 클래스</span>
   </header>
 
   <div class="scroll">
@@ -150,7 +159,16 @@
         </div>
         {#if varConflict}<p class="error">변수 '{varName}'이(가) 이미 다른 경로로 정의돼 있습니다. 다른 이름을 쓰세요.</p>{/if}
         {#if varInvalid}<p class="error">변수 이름은 영문·숫자·밑줄만 쓸 수 있고 숫자로 시작할 수 없습니다.</p>{/if}
+        {#if items.length}
+          <div class="find">
+            <Icon name="search" size={13} />
+            <input class="query" bind:value={query} placeholder="목록에서 찾기 — 이름·경로·명령 (띄어 쓰면 모두 포함)" spellcheck="false" aria-label="목록에서 찾기" onkeydown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); query = '' } }} />
+            {#if query}<span class="muted">{items.length - hidden} / {items.length}</span><button class="link" onclick={() => (query = '')}>지우기</button>{/if}
+          </div>
+        {/if}
       </section>
+
+      {#if query && hidden === items.length}<p class="empty">'{query}'에 맞는 후보가 없습니다.</p>{/if}
 
       {#each sections as section (section.kind)}
         {@const allOn = section.rows.every((r) => r.item.selected)}
@@ -160,11 +178,16 @@
               <input type="checkbox" checked={allOn} onchange={(e) => setSection(section.kind, e.currentTarget.checked)} />
               <b>{SOURCE_LABELS[section.kind]}</b>
             </label>
-            <span class="muted">{section.rows.filter((r) => r.item.selected).length} / {section.rows.length}</span>
+            <span class="muted">{section.rows.filter((r) => r.item.selected).length} / {section.rows.length}{#if section.rows.length < section.total}{` (전체 ${section.total})`}{/if}</span>
           </div>
+          {#if section.kind === 'test'}
+            <p class="hint sect">IntelliJ에서 아직 실행해 보지 않은 테스트 클래스도 찾습니다(클래스 옆 실행 버튼과 같은 구성). 최근에 고친 파일이 위에 옵니다.</p>
+          {/if}
           {#each section.rows as { item, index } (item.candidate.key)}
             {@const c = item.candidate}
             {@const exists = existingKeys.has(c.key)}
+            {@const target = c.source === 'test' ? testTarget(c.service) : null}
+            {@const owner = !exists && target ? owners.get(target) : undefined}
             <div class="cand" class:off={!item.selected}>
               <div class="line1">
                 <input type="checkbox" bind:checked={items[index].selected} aria-label="{c.service.name} 선택" />
@@ -172,6 +195,8 @@
                 <input class="group" bind:value={items[index].group} list="import-groups" placeholder="그룹 없음" spellcheck="false" aria-label="그룹" />
                 <span class="badge">{KIND_LABELS[c.service.type]}</span>
                 {#if exists}<span class="badge exists" title="같은 원본에서 이미 가져온 서비스가 있습니다. 선택하면 실행 정의를 갱신합니다.">이미 있음 · 갱신</span>{/if}
+                {#if owner}<span class="badge exists" title="이 테스트를 실행하는 서비스 '{owner}'이(가) 이미 있습니다. 선택하면 하나 더 만듭니다.">같은 테스트 있음</span>{/if}
+                {#if c.modified}<span class="when" title="파일을 고친 때: {new Date(c.modified).toLocaleString()}">{modifiedLabel(c.modified)}</span>{/if}
                 <button class="more" title="자세히" onclick={() => (expanded[c.key] = !expanded[c.key])}>
                   <Icon name={expanded[c.key] ? 'chevron-down' : 'chevron-right'} size={14} />
                 </button>
@@ -250,7 +275,7 @@
 
   {#if scan && items.length}
     <footer class="actions">
-      <span class="muted">{selectedCount}개 선택</span>
+      <span class="muted">{selectedCount}개 선택{#if hiddenSelected}{` (찾기에 가려진 ${hiddenSelected}개 포함)`}{/if}</span>
       <span class="spacer"></span>
       <button class="btn" onclick={() => { scan = null; items = [] }}>취소</button>
       <button class="btn primary" disabled={!selectedCount || importing || varConflict || varInvalid} onclick={doImport}>
@@ -483,6 +508,41 @@
   .badge.exists {
     background: color-mix(in srgb, var(--accent) 18%, transparent);
     color: var(--accent-text);
+  }
+  .when {
+    flex: none;
+    min-width: 52px;
+    color: var(--faint);
+    font-size: 11.5px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .find {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    color: var(--faint);
+  }
+  .find .query {
+    flex: 1;
+    max-width: 420px;
+  }
+  .find .link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .hint.sect {
+    margin: 2px 0 8px;
+  }
+  .empty {
+    margin: 14px 0;
+    color: var(--faint);
+    font-size: 12.5px;
   }
   .more {
     display: grid;

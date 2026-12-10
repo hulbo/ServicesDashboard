@@ -174,6 +174,22 @@ function mockScan(root: string): ScanResult {
         },
         { command: 'gradlew.bat --console=plain :apps:batch:bootRun', profiles: ['local', 'prod'], recommended: false },
       ),
+      ...[
+        ['com.example.batch.mig.MigrateOrdersTest', 'apps/batch', 40 * 60_000],
+        ['com.example.batch.mig.MigrateUsersTest', 'apps/batch', 3 * 86_400_000],
+        ['com.example.portal.PortalApplicationTests', 'apps/portal', 40 * 86_400_000],
+      ].map(([fqn, dir, ago]) => {
+        const name = String(fqn).split('.').pop()!
+        const module = `:${String(dir).replace(/\//g, ':')}`
+        return mk(
+          `test:gradle:${module}#${fqn}`,
+          'test',
+          `${dir}/src/test/java/${String(fqn).replace(/\./g, '/')}.java`,
+          null,
+          { name, type: 'gradle', cwd: r, gradle: { tasks: [`${module}:test`, '--tests', String(fqn)] } },
+          { command: `gradlew.bat --console=plain --no-daemon ${module}:test --tests ${fqn}`, recommended: false, modified: Date.now() - Number(ago) },
+        )
+      }),
     ],
   }
 }

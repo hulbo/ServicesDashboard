@@ -1,9 +1,9 @@
-//! IntelliJ 구성이 없어도 찾을 수 있는 후보: package.json scripts, Spring Boot 모듈.
+//! IntelliJ 구성이 없어도 찾을 수 있는 후보: package.json scripts, Spring Boot 모듈, 테스트 클래스.
 
 use std::path::Path;
 
 use super::project::{applies_boot_plugin, gradle_build_file, Project};
-use super::util::{read_text, rel, spring_main_classes, spring_profiles, to_slash, walk_files};
+use super::util::{read_text, rel, spring_main_classes, spring_profiles, test_classes, to_slash, walk_files, TestClass};
 use super::{Candidate, ScanContext, SourceKind};
 use crate::model::{GradleOpts, MavenOpts, NpmOpts, PackageManager, RuntimeOpts, Service, ServiceKind, SpringOpts};
 
@@ -146,4 +146,67 @@ pub fn spring(project: &Project, _ctx: &ScanContext) -> Vec<Candidate> {
         }
     }
     out
+}
+
+/// 한 번 스캔할 때 테스트 소스에서 읽는 파일 최대 수 (모든 모듈 합계)
+const MAX_TEST_FILES: usize = 20_000;
+
+/// 소스의 테스트 클래스: IntelliJ에서 클래스 옆 실행 버튼을 누르면 만들어지는 구성과 같은 것을 미리 만든다.
+/// Gradle은 `:모듈:test --tests 클래스`, Maven은 `-pl 모듈 test -Dtest=클래스`. 최근에 고친 파일이 앞에 온다.
+pub fn tests(project: &Project) -> Vec<Candidate> {
+    let root = &project.root;
+    let mut budget = MAX_TEST_FILES;
+    let mut out = Vec::new();
+    let jdk = || project.project_jdk.clone().map(|j| RuntimeOpts { jdk: Some(j), ..Default::default() });
+    if let Some(gradle) = &project.gradle {
+        let mut paths: Vec<String> = vec![String::new()];
+        paths.extend(gradle.projects.iter().cloned());
+        for path in paths {
+            let dir = project.gradle_project_dir(&path);
+            for t in test_classes(&dir, &mut budget) {
+                // 루트 프로젝트도 `:test`로 적어야 하위 프로젝트의 test까지 돌지 않는다
+                let tasks = vec![format!("{path}:test"), "--tests".into(), t.fqn.clone()];
+                let svc = Service {
+                    name: simple_name(&t.fqn),
+                    kind: ServiceKind::Gradle,
+                    cwd: Some(to_slash(root)),
+                    gradle: Some(GradleOpts { tasks, ..Default::default() }),
+                    runtime: jdk(),
+                    ..Default::default()
+                };
+                out.push(test_candidate(format!("test:gradle:{path}#{}", t.fqn), root, &t, svc));
+            }
+        }
+    }
+    for m in &project.maven {
+        let dir = if m.rel_dir.is_empty() { root.clone() } else { root.join(&m.rel_dir) };
+        for t in test_classes(&dir, &mut budget) {
+            let svc = Service {
+                name: simple_name(&t.fqn),
+                kind: ServiceKind::Maven,
+                cwd: Some(to_slash(root)),
+                maven: Some(MavenOpts {
+                    module: (!m.rel_dir.is_empty()).then(|| m.rel_dir.clone()),
+                    goals: vec!["test".into()],
+                    options: vec![format!("-Dtest={}", t.fqn)],
+                    ..Default::default()
+                }),
+                runtime: jdk(),
+                ..Default::default()
+            };
+            out.push(test_candidate(format!("test:maven:{}#{}", m.rel_dir, t.fqn), root, &t, svc));
+        }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.service.name.cmp(&b.service.name)));
+    out
+}
+
+fn simple_name(fqn: &str) -> String {
+    fqn.rsplit('.').next().unwrap_or(fqn).to_string()
+}
+
+fn test_candidate(key: String, root: &Path, t: &TestClass, svc: Service) -> Candidate {
+    let mut c = Candidate::new(key, SourceKind::Test, rel(root, &t.path), svc);
+    c.modified = t.modified;
+    c
 }

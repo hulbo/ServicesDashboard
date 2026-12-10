@@ -9,9 +9,14 @@ public static class SdE2eWindow {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 }
 "@
-$p = Get-Process -Id $ProcId
-for ($i = 0; $i -lt 50 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
-$h = $p.MainWindowHandle
+# 창이 아직 없거나 프로세스가 끝났으면 조용히 알리고 끝낸다 (시험 쪽에서 연결 끊김으로 드러난다)
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 100 -and $h -eq [IntPtr]::Zero; $i++) {
+  $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+  if (-not $p) { "iconic=no-process"; exit 0 }
+  if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $h = $p.MainWindowHandle } else { Start-Sleep -Milliseconds 100 }
+}
+if ($h -eq [IntPtr]::Zero) { "iconic=no-window"; exit 0 }
 $ok = 0
 for ($i = 0; $i -lt 60 -and $ok -lt 6; $i++) {
   if ([SdE2eWindow]::IsIconic($h)) { $ok++ } else { $ok = 0; [SdE2eWindow]::ShowWindow($h, 7) | Out-Null }  # SW_SHOWMINNOACTIVE

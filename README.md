@@ -27,7 +27,7 @@ Spring Boot(Gradle·Maven), Node(npm·yarn·pnpm), jar, 임의 명령으로 된 
 
 | 기능 | 설명 |
 |---|---|
-| **설정 가져오기** | 프로젝트 폴더를 고르면 IntelliJ 실행 구성, `package.json` 스크립트, Spring Boot 모듈, VS Code `launch.json`을 찾아 서비스로 만듭니다 |
+| **설정 가져오기** | 프로젝트 폴더를 고르면 IntelliJ 실행 구성, `package.json` 스크립트, Spring Boot 모듈, VS Code `launch.json`, 테스트 클래스(IntelliJ에서 아직 실행하지 않은 것도)를 찾아 서비스로 만듭니다 |
 | **한 번에 실행·중지** | 그룹·프리셋 단위 실행, 의존 순서 실행, 자동 재시작, 디버그 모드. 중지하면 자식 프로세스까지 확실히 종료합니다 |
 | **보기 좋은 콘솔** | ANSI 색상, 한글 인코딩 자동 판별, ERROR·WARN 필터, 스택트레이스 접기, 검색, 여러 서비스를 합친 통합 로그 |
 | **준비·포트 감지** | `Started …` 로그·포트·헬스 URL로 준비 완료를 판단하고, 로그의 주소를 클릭해 엽니다. 포트가 겹치면 점유한 프로세스를 알려 줍니다 |

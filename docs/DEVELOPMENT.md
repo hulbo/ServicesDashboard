@@ -78,7 +78,7 @@ src-tauri/src/             백엔드 (Rust, Tauri 2)
   shell.rs                 트레이·창 닫기·알림
   fonts.rs                 설치된 글꼴 목록 (DirectWrite)
   update.rs                앱 안 업데이트 (확인·받기·서명 확인·설치)
-  importers/               IntelliJ 실행 구성·package.json·Spring Boot 모듈·VS Code·공유 파일
+  importers/               IntelliJ 실행 구성·package.json·Spring Boot 모듈·테스트 클래스·VS Code·공유 파일
 src-tauri/windows/hooks.nsh  설치 프로그램 후크 (바탕화면 바로가기, 업데이트 바로가기)
 scripts/latest-json.mjs    릴리스용 latest.json 만들기 (앱 안 업데이트)
 e2e/                       실제 앱 E2E 시험 (lib.mjs 공통 하네스, 기능별 시험, run-all.mjs)

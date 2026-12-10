@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { EXIT_SKIP } from './lib.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const ALL = ['console', 'reorder', 'fonts', 'toolbar', 'autohide', 'group', 'update']
+const ALL = ['console', 'reorder', 'fonts', 'toolbar', 'autohide', 'group', 'import', 'update']
 const picked = process.argv.slice(2)
 const unknown = picked.filter((n) => !ALL.includes(n))
 if (unknown.length) {

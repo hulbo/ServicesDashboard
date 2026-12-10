@@ -16,7 +16,7 @@
   const tools = $derived<Tool[]>([
     { label: '서비스 추가', title: '서비스 추가', icon: 'plus', group: 0, action: () => app.addService(app.selection?.kind === 'group' ? app.selection.id : undefined) },
     { label: '그룹 추가', title: '그룹 추가', icon: 'folder-plus', group: 0, action: () => app.addGroup() },
-    { label: '가져오기', title: '가져오기 (IntelliJ·package.json·Spring Boot)', icon: 'import', group: 0, active: app.selection?.kind === 'import', action: () => app.select({ kind: 'import' }) },
+    { label: '가져오기', title: '가져오기 (IntelliJ·package.json·Spring Boot·테스트 클래스)', icon: 'import', group: 0, active: app.selection?.kind === 'import', action: () => app.select({ kind: 'import' }) },
     { label: '브랜치', title: '브랜치 (git 브랜치 보기·전환)', icon: 'branch', group: 0, active: app.selection?.kind === 'branches', action: () => app.openBranches() },
     { label: '전체 중지', title: '실행 중인 서비스 모두 중지', icon: 'stop-all', group: 1, danger: true, disabled: app.runningCount === 0, action: () => app.stopAll() },
     { label: '런타임', title: '런타임 (JDK·Node·Maven)', icon: 'runtime', group: 2, active: app.selection?.kind === 'runtimes', action: () => app.select({ kind: 'runtimes' }) },

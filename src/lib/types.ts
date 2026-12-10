@@ -73,7 +73,7 @@ export interface ServiceSource {
   origin: string
 }
 
-export type SourceKind = 'intellij' | 'npm' | 'gradle' | 'maven' | 'vscode' | 'shared'
+export type SourceKind = 'intellij' | 'npm' | 'gradle' | 'maven' | 'vscode' | 'shared' | 'test'
 
 export interface PresetCandidate {
   key: string
@@ -95,6 +95,8 @@ export interface Candidate {
   recommended: boolean
   command: string | null
   commandError: string | null
+  /** 원본 파일을 마지막으로 고친 때 (Unix ms, 테스트 클래스 후보) */
+  modified?: number
 }
 
 export interface ScanResult {
@@ -123,6 +125,7 @@ export const SOURCE_LABELS: Record<SourceKind, string> = {
   npm: 'npm 스크립트',
   gradle: 'Spring Boot (Gradle)',
   maven: 'Spring Boot (Maven)',
+  test: '테스트 클래스',
 }
 
 export interface Workspace {

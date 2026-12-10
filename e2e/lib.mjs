@@ -98,6 +98,12 @@ class App {
         for (const cb of this.listeners.get(m.method) ?? []) cb(m.params)
       }
     }
+    // 앱이 죽거나 화면이 끊기면 기다리던 호출을 오류로 끝낸다 (끝없이 기다리다 node가 조용히 끝나지 않게)
+    ws.onclose = () => {
+      this.closed = true
+      for (const done of this.pending.values()) done({ error: { message: `앱 화면 연결이 끊어졌습니다 (종료 코드 ${this.proc.exitCode})` } })
+      this.pending.clear()
+    }
   }
 
   /** CDP 이벤트 받기 (예: Input.dragIntercepted) */
@@ -107,6 +113,7 @@ class App {
   }
 
   send(method, params = {}) {
+    if (this.closed) return Promise.resolve({ error: { message: `앱 화면 연결이 끊어졌습니다 (종료 코드 ${this.proc.exitCode})` } })
     return new Promise((resolve) => {
       const id = ++this.seq
       this.pending.set(id, resolve)
