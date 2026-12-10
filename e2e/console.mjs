@@ -77,8 +77,12 @@ await headBtn('재시작')
 check(
   '재시작 후 새 로그',
   await app.waitFor(async () => {
+    // 상태를 먼저 본다. 재시작은 이전 실행이 끝나 '중지됨'(pid 없음)이 된 다음에 로그를 비우고 새로 띄우므로,
+    // pid가 없는 순간을 '새 실행'으로 보면 이전 실행의 로그를 새 로그로 착각한다.
+    const st = await app.statusOf('web')
+    if (typeof st.pid !== 'number' || st.pid === pid0 || !['starting', 'running'].includes(st.state)) return false
     const lines = await texts('web')
-    return (await app.statusOf('web')).pid !== pid0 && lines.includes('READY-MARK') && runs(lines) === 1
+    return lines.includes('READY-MARK') && runs(lines) === 1
   }, 15000),
 )
 let now = await texts('web')
