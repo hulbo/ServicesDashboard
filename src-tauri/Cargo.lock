@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "services-dashboard"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "dirs",
