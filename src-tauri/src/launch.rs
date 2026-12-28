@@ -90,6 +90,15 @@ pub struct LaunchSpec {
     pub encoding: OutputEncoding,
     /// 디버그로 시작했으면 디버거 포트
     pub debug_port: Option<u16>,
+    /// 호출을 기록하려고 서버 포트를 바꿔 띄우는 경우
+    pub capture: Option<CapturePorts>,
+}
+
+/// 호출 기록: 대시보드가 `public`을 받아 서버가 실제로 여는 `target`으로 넘긴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturePorts {
+    pub public: u16,
+    pub target: u16,
 }
 
 /// java-main 실행에 쓸 클래스패스 (AppCore가 준비해 넘긴다)
@@ -127,6 +136,25 @@ pub struct LaunchContext<'a> {
     /// 디버그로 시작
     pub debug: bool,
     pub java_classpath: Option<&'a JavaClasspath>,
+    /// 호출을 기록할 포트 (`capture_port`로 찾은 원래 포트와 새로 고른 안쪽 포트)
+    pub capture: Option<CapturePorts>,
+}
+
+const SERVER_PORT_ARG: &str = "--server.port=";
+
+/// 호출을 기록할 서비스의 원래 포트. 직접 적은 `server.port`가 먼저고, 설정한 포트, 감지했던 포트 순이다.
+pub fn capture_port(ws: &Workspace, workspace_dir: &Path, svc: &Service, known: &[u16]) -> Option<u16> {
+    let vars = VarContext::new(&ws.variables, &workspace_dir.to_string_lossy());
+    let given = |list: &[String], prefix: &str| -> Option<u16> {
+        list.iter().rev().find_map(|a| vars.expand(a).ok()?.trim().strip_prefix(prefix)?.trim().parse().ok())
+    };
+    given(&svc.args, SERVER_PORT_ARG)
+        .or_else(|| given(&svc.jvm_args, "-Dserver.port="))
+        .or_else(|| vars.expand(svc.env.get("SERVER_PORT")?).ok()?.trim().parse().ok())
+        .or_else(|| svc.capture.as_ref().and_then(|c| c.port))
+        .or_else(|| svc.ports.first().copied())
+        .or_else(|| known.first().copied())
+        .filter(|p| *p != 0)
 }
 
 pub fn build(ctx: &LaunchContext, svc: &Service) -> Result<LaunchSpec, String> {
@@ -224,6 +252,11 @@ pub fn build(ctx: &LaunchContext, svc: &Service) -> Result<LaunchSpec, String> {
         && !args.iter().any(|a| a.starts_with(SPRING_ANSI_ARG))
     {
         args.push(format!("{SPRING_ANSI_ARG}=always"));
+    }
+    if let Some(c) = ctx.capture.filter(|_| svc.captures()) {
+        // 같은 옵션이 두 번 있으면 Spring이 "3001,50123"으로 합쳐 읽으므로 원래 값은 뺀다
+        args.retain(|a| !a.trim().starts_with(SERVER_PORT_ARG));
+        args.push(format!("{SERVER_PORT_ARG}{}", c.target));
     }
     let profiles: Vec<String> = svc
         .spring
@@ -443,6 +476,7 @@ pub fn build(ctx: &LaunchContext, svc: &Service) -> Result<LaunchSpec, String> {
         display,
         encoding: svc.encoding,
         debug_port,
+        capture: ctx.capture.filter(|_| svc.captures()),
     })
 }
 
@@ -693,10 +727,46 @@ mod tests {
                     runtimes: &self.runtimes,
                     debug: self.debug,
                     java_classpath: self.cp.as_ref(),
+                    capture: Some(CapturePorts { public: 3001, target: 50123 }),
                 },
                 svc,
             )
         }
+    }
+
+    /// 호출 기록을 켠 서비스만 안쪽 포트로 띄운다
+    #[test]
+    fn capture_moves_server_port() {
+        let fx = Fixture::new();
+        let mut s = svc(ServiceKind::GradleBoot);
+        s.cwd = Some(fx.path().to_string_lossy().into_owned());
+        s.args = vec!["--server.port=3001".into(), "--a=b".into()];
+        let spec = fx.build(&s).unwrap();
+        assert!(spec.display.contains("--server.port=3001") && spec.capture.is_none(), "{}", spec.display);
+
+        s.capture = Some(crate::model::CaptureOpts { enabled: true, ..Default::default() });
+        let spec = fx.build(&s).unwrap();
+        assert!(spec.display.contains("--server.port=50123") && !spec.display.contains("3001"), "{}", spec.display);
+        assert!(spec.display.contains("--a=b"));
+        assert_eq!(spec.capture, Some(CapturePorts { public: 3001, target: 50123 }));
+
+        // 원래 포트: 직접 적은 server.port → 기록 설정 → 서비스 포트 → 감지했던 포트
+        let port = |s: &Service, known: &[u16]| capture_port(&fx.ws, fx.path(), s, known);
+        assert_eq!(port(&s, &[9]), Some(3001));
+        s.args.clear();
+        assert_eq!(port(&s, &[]), None);
+        assert_eq!(port(&s, &[9]), Some(9));
+        s.ports = vec![8080];
+        assert_eq!(port(&s, &[9]), Some(8080));
+        s.capture.as_mut().unwrap().port = Some(8081);
+        assert_eq!(port(&s, &[9]), Some(8081));
+        s.jvm_args = vec!["-Dserver.port=8082".into()];
+        assert_eq!(port(&s, &[9]), Some(8082));
+
+        // Spring Boot가 아니면 켜져 있어도 건드리지 않는다
+        let mut sh = svc(ServiceKind::Shell);
+        sh.capture = s.capture.clone();
+        assert!(!sh.captures());
     }
 
     fn svc(kind: ServiceKind) -> Service {

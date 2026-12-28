@@ -79,7 +79,7 @@ export function mergeImported(existing: Service, fresh: Service): Service {
     name: existing.name,
     group: existing.group,
   }
-  for (const key of ['notes', 'encoding', 'inject'] as const) {
+  for (const key of ['notes', 'encoding', 'inject', 'capture'] as const) {
     if (existing[key] !== undefined) (merged as Record<string, unknown>)[key] = existing[key]
     else delete (merged as Record<string, unknown>)[key]
   }

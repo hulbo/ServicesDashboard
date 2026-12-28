@@ -28,6 +28,8 @@ dirs = "7.0.0"
 indexmap = { version = "2.14.2", features = ["serde"] }
 roxmltree = "0.21.2"
 regex = { version = "1.13.2", default-features = false, features = ["perf", "std", "unicode-case", "unicode-perl"] }
+# 압축된 응답 본문 보기 (Tauri가 이미 쓰는 버전)
+flate2 = "1.1.11"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-single-instance = "2.5.5"

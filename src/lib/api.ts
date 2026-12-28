@@ -4,6 +4,8 @@
 import type {
   AppInfo,
   BranchInfo,
+  CallDetail,
+  CallList,
   GitRepo,
   LaunchPreview,
   LogBatch,
@@ -13,6 +15,7 @@ import type {
   PortOwner,
   RuntimeInfo,
   ScanResult,
+  SendRequest,
   Service,
   ServiceStatus,
   StartError,
@@ -43,6 +46,15 @@ export interface Backend {
   stopAll(): Promise<void>
   getLogs(id: string): Promise<LogLine[]>
   clearLogs(id: string): Promise<void>
+  /** 최근 HTTP 호출 목록 */
+  calls(id: string): Promise<CallList>
+  /** 호출 하나의 입력과 결과 */
+  callDetail(id: string, call: number): Promise<CallDetail>
+  /** 고친 내용으로 다시 호출하고 그 입력과 결과를 돌려준다 */
+  callSend(id: string, request: SendRequest): Promise<CallDetail>
+  clearCalls(id: string): Promise<void>
+  /** 최근 호출이 바뀐 서비스 ID들 */
+  onCalls(cb: (ids: string[]) => void): Promise<() => void>
   preview(service: Service): Promise<LaunchPreview>
   scanProject(root: string): Promise<ScanResult>
   detectRuntimes(refresh: boolean): Promise<RuntimeInfo[]>
@@ -119,6 +131,11 @@ async function createTauriBackend(): Promise<Backend> {
     stopAll: () => call('stop_all'),
     getLogs: (id) => call('logs_get', { id }),
     clearLogs: (id) => call('logs_clear', { id }),
+    calls: (id) => call('calls_list', { id }),
+    callDetail: (id, callId) => call('call_detail', { id, call: callId }),
+    callSend: (id, request) => call('call_send', { id, request }),
+    clearCalls: (id) => call('calls_clear', { id }),
+    onCalls: (cb) => listen<string[]>('service://calls', (e) => cb(e.payload)),
     preview: (service) => call('launch_preview', { service }),
     scanProject: (root) => call('project_scan', { root }),
     detectRuntimes: (refresh) => call('runtimes_detect', { refresh }),

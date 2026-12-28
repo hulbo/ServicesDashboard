@@ -1,7 +1,7 @@
 // 서비스 편집 폼용 도우미: 편집하기 쉬운 형태로 채우고, 저장 전에 쓸모없는 값을 걷어 낸다.
 
 import type { Service, ServiceKind } from './types'
-import { JAVA_KINDS, MAIN_CLASS_KINDS, MAVEN_KINDS, NODE_KINDS } from './types'
+import { CAPTURE_KINDS, JAVA_KINDS, MAIN_CLASS_KINDS, MAVEN_KINDS, NODE_KINDS } from './types'
 
 const BLOCKS = ['npm', 'node', 'gradle', 'maven', 'jar', 'shell', 'spring'] as const
 
@@ -57,6 +57,7 @@ export function normalizeForEdit(src: Service): Service {
   s.readiness ??= {}
   s.dependsOn ??= []
   s.debug ??= {}
+  s.capture ??= {}
   s.javaMain ??= {}
   s.javaMain.source ??= 'gradle'
   s.javaMain.rebuild ??= 'auto'
@@ -112,6 +113,8 @@ export function cleanForSave(src: Service): Service {
     if (s.javaMain.source !== 'manual') delete s.javaMain.classpath
   }
   if (s.debug && s.debug.suspend !== true) delete s.debug.suspend
+  if (!CAPTURE_KINDS.includes(s.type)) delete s.capture
+  else if (s.capture && s.capture.enabled !== true) delete s.capture.enabled
   if (s.dependsOn) s.dependsOn = s.dependsOn.filter((d) => d !== s.id)
   if (s.encoding === 'auto') delete s.encoding
   if (typeof s.name === 'string') s.name = s.name.trim() || '이름 없음'

@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::calls::{self, CallHub, Tap};
 use crate::job::{self, Job};
-use crate::launch::LaunchSpec;
+use crate::launch::{CapturePorts, LaunchSpec};
 use crate::logs::{self, LineAssembler, LogBatch, LogHub, STREAM_ERR, STREAM_OUT, STREAM_SYS};
 use crate::model::OutputEncoding;
 use crate::watch::{self, ReadySpec};
 
 /// 감지한 포트·URL을 이 개수까지만 보관한다.
 const MAX_FOUND: usize = 6;
+/// 같은 포트의 주소는 이 개수까지만 접속 주소로 보여 준다.
+const MAX_URLS_PER_PORT: usize = 2;
 
 /// 줄바꿈 없이 이 시간 동안 출력이 멈추면 남은 내용을 한 줄로 내보낸다.
 const PARTIAL_FLUSH: Duration = Duration::from_millis(150);
@@ -55,7 +58,7 @@ pub struct ServiceStatus {
     pub error: Option<String>,
     /// 로그에서 감지한 포트
     pub ports: Vec<u16>,
-    /// 로그에서 감지한 로컬 URL
+    /// 접속 주소: 준비되기 전에 로그에 나온 로컬 URL (그 뒤에 찍히는 요청 주소는 `CallHub`로 간다)
     pub urls: Vec<String>,
     /// 준비 완료 시각
     pub ready_at: Option<u64>,
@@ -109,6 +112,9 @@ pub struct ProcessManager {
     known_ports: Mutex<HashMap<String, Vec<u16>>>,
     /// java-main 클래스패스 준비(빌드) 중인 프로세스
     preparing: Mutex<HashMap<String, (Arc<Job>, Arc<AtomicBool>)>>,
+    pub calls: Arc<CallHub>,
+    /// 호출을 기록하며 넘기는 중인 서비스 (실행 번호와 함께)
+    taps: Mutex<HashMap<String, (u64, Tap)>>,
 }
 
 /// 준비 단계가 사용자 중지로 끝났을 때 돌려주는 오류 (실패로 알리지 않는다)
@@ -125,6 +131,8 @@ impl ProcessManager {
             next_run: AtomicU64::new(1),
             known_ports: Mutex::new(HashMap::new()),
             preparing: Mutex::new(HashMap::new()),
+            calls: Arc::default(),
+            taps: Mutex::new(HashMap::new()),
         })
     }
 
@@ -361,11 +369,15 @@ impl ProcessManager {
             let me = Arc::clone(self);
             let id = id.to_string();
             let ready = ready.clone();
-            Arc::new(move |text: &str| me.on_line(&id, run_id, ready.as_ref(), text)) as LineHook
+            let capture = spec.capture;
+            Arc::new(move |text: &str| me.on_line(&id, run_id, ready.as_ref(), capture, text)) as LineHook
         };
         let output_done = self.spawn_output_pump(id, &mut child, spec.encoding, watcher);
         if let Some(r) = ready {
             self.spawn_ready_probe(id, run_id, r);
+        }
+        if let Some(c) = spec.capture {
+            self.spawn_tap(id, run_id, c);
         }
 
         let me = Arc::clone(self);
@@ -450,15 +462,77 @@ impl ProcessManager {
         self.statuses.lock().unwrap().get(id).is_some_and(|s| s.run_id == run_id && s.state == RunState::Starting)
     }
 
+    fn is_run(&self, id: &str, run_id: u64) -> bool {
+        self.running.lock().unwrap().get(id).is_some_and(|r| r.run_id == run_id)
+    }
+
+    /// 서버가 안쪽 포트를 열면 원래 포트를 받아 기록하며 넘기기 시작한다.
+    /// 그 전에는 원래 포트가 닫혀 있어야 준비 확인(포트 응답)이 맞다.
+    fn spawn_tap(self: &Arc<Self>, id: &str, run_id: u64, ports: CapturePorts) {
+        let me = Arc::clone(self);
+        let id = id.to_string();
+        let CapturePorts { public, target } = ports;
+        let _ = thread::Builder::new().name(format!("tap-wait-{id}")).spawn(move || {
+            while me.is_run(&id, run_id) {
+                if watch::port_open(public) {
+                    me.logs.push(
+                        &id,
+                        STREAM_SYS,
+                        format!("⚠ 서버가 바꿔 준 포트({target}) 대신 {public} 포트를 직접 열어 호출을 기록하지 못합니다. Spring Boot 서비스인지 확인하세요."),
+                    );
+                    return;
+                }
+                if !watch::port_open(target) {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let sink = {
+                    let (hub, id) = (me.calls.clone(), id.clone());
+                    Arc::new(move |c| hub.captured(&id, c))
+                };
+                match Tap::open(public, target, sink) {
+                    Ok(tap) => {
+                        me.taps.lock().unwrap().insert(id.clone(), (run_id, tap));
+                        me.calls.set_capturing(&id, Some((public, target)));
+                        me.logs.push(&id, STREAM_SYS, format!("● 호출 기록: {public} 포트로 온 요청을 기록하며 서버({target})로 넘깁니다."));
+                        // 그 사이 끝났으면 바로 정리한다
+                        if !me.is_run(&id, run_id) {
+                            me.close_tap(&id, run_id);
+                        }
+                    }
+                    Err(e) => me.logs.push(&id, STREAM_SYS, format!("✕ 호출 기록을 시작하지 못했습니다. {public} 포트를 열 수 없습니다: {e}")),
+                }
+                return;
+            }
+        });
+    }
+
+    fn close_tap(&self, id: &str, run_id: u64) {
+        let tap = {
+            let mut taps = self.taps.lock().unwrap();
+            if taps.get(id).is_some_and(|(r, _)| *r == run_id) { taps.remove(id) } else { None }
+        };
+        if tap.is_some() {
+            self.calls.set_capturing(id, None);
+        }
+    }
+
     /// 출력 한 줄마다: 준비 신호 확인, 포트·URL 감지
-    fn on_line(&self, id: &str, run_id: u64, ready: Option<&ReadySpec>, text: &str) {
+    fn on_line(&self, id: &str, run_id: u64, ready: Option<&ReadySpec>, capture: Option<CapturePorts>, text: &str) {
         let plain = watch::strip_ansi(text);
         if let Some(spec) = ready {
             if spec.matches(&plain) && self.is_starting(id, run_id) {
                 self.mark_ready(id, run_id, None);
             }
         }
-        let found = watch::detect(&plain);
+        let mut found = watch::detect(&plain);
+        if let Some(c) = capture {
+            // "Tomcat started on port 50123": 밖에서 쓰는 포트로 바꿔 보여 준다
+            found.ports.iter_mut().filter(|p| **p == c.target).for_each(|p| *p = c.public);
+            for u in &mut found.urls {
+                *u = u.replacen(&format!(":{}/", c.target), &format!(":{}/", c.public), 1);
+            }
+        }
         if found.ports.is_empty() && found.urls.is_empty() {
             return;
         }
@@ -471,9 +545,11 @@ impl ProcessManager {
                 }
             }
         }
+        let mut called = Vec::new();
         let updated = {
             let mut statuses = self.statuses.lock().unwrap();
             let Some(st) = statuses.get_mut(id).filter(|s| s.run_id == run_id) else { return };
+            let is_address = found.announced || st.state == RunState::Starting;
             let mut changed = false;
             for p in found.ports {
                 if !st.ports.contains(&p) && st.ports.len() < MAX_FOUND {
@@ -482,13 +558,32 @@ impl ProcessManager {
                 }
             }
             for u in found.urls {
-                if !st.urls.contains(&u) && st.urls.len() < MAX_FOUND {
-                    st.urls.push(u);
+                let Some((port, target)) = watch::split_local_url(&u) else { continue };
+                if st.urls.contains(&u) {
+                    continue;
+                }
+                let on_port = st.urls.iter().filter(|x| watch::split_local_url(x).is_some_and(|(p, _)| p == port)).count();
+                let address = if is_address {
+                    (on_port < MAX_URLS_PER_PORT).then(|| u.clone())
+                } else {
+                    // 준비된 뒤 찍히는 주소는 서버가 처리한 요청이다. 접속 주소로는 포트만 쓴다.
+                    // 준비 감지가 없는 서비스는 구분할 수 없어, 포트마다 처음 나온 주소를 접속 주소로 본다.
+                    let first = on_port == 0;
+                    if target != "/" && !(first && ready.is_none()) {
+                        called.push((calls::method_in_log(&plain, target), port, target.to_string()));
+                    }
+                    first.then(|| if ready.is_some() { format!("http://localhost:{port}/") } else { u.clone() })
+                };
+                if let Some(a) = address.filter(|_| st.urls.len() < MAX_FOUND) {
+                    st.urls.push(a);
                     changed = true;
                 }
             }
             changed.then(|| st.clone())
         };
+        for (method, port, target) in called {
+            self.calls.logged(id, method, port, &target);
+        }
         if let Some(st) = updated {
             self.sink.status(&st);
         }
@@ -606,6 +701,9 @@ impl ProcessManager {
             ready_at,
             debug_port,
         });
+
+        // 다시 시작할 때 원래 포트를 바로 쓸 수 있게 먼저 놓는다
+        self.close_tap(&id, run_id);
 
         // 최종 상태를 먼저 기록한 뒤에 실행 목록에서 뺀다. 순서가 반대면 stop()이 돌아온 직후
         // (재시작 등) 상태가 아직 '중지 중'으로 보여 다시 시작하지 않거나, 늦게 온 '중지됨'이 새 실행의 '대기 중'을 덮어쓴다.
@@ -762,6 +860,7 @@ mod tests {
             display: command.to_string(),
             encoding: OutputEncoding::Auto,
             debug_port: None,
+            capture: None,
         }
     }
 
@@ -869,6 +968,36 @@ mod tests {
         // 종료 뒤에도 감지한 포트는 남는다 (다음 시작 전 충돌 검사용)
         let s = wait_state(&pm, "r1", RunState::Stopped);
         assert_eq!(s.ports, vec![5173, 8080]);
+    }
+
+    /// 준비된 뒤 로그에 찍히는 요청 주소는 접속 주소가 아니라 최근 호출로 간다
+    #[test]
+    fn request_urls_after_ready_become_calls() {
+        let hub = Arc::new(LogHub::new(1000));
+        let pm = ProcessManager::new(hub.clone(), Arc::new(Collect::default()));
+        let steps = ["echo READY", "ping -n 2 127.0.0.1 > nul", "echo StopWatch 'http://localhost:3001/api/a': 5ms", "echo POST http://localhost:3001/api/b", "ping -n 30 127.0.0.1 > nul"];
+        let cmd = if cfg!(windows) {
+            steps.join(" & ")
+        } else {
+            "echo READY; sleep 1; echo \"StopWatch 'http://localhost:3001/api/a': 5ms\"; echo POST http://localhost:3001/api/b; sleep 30".into()
+        };
+        pm.start("c1", shell_spec(&cmd), ready(&["READY"], vec![], 60_000)).unwrap();
+        wait_state(&pm, "c1", RunState::Running);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pm.calls.list("c1").calls.len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let calls = pm.calls.list("c1").calls;
+        let seen: Vec<_> = calls.iter().map(|c| (c.method.as_deref(), c.port, c.target.as_str())).collect();
+        assert_eq!(seen, vec![(Some("POST"), 3001, "/api/b"), (None, 3001, "/api/a")]);
+        assert_eq!(pm.status("c1").urls, vec!["http://localhost:3001/"]);
+        pm.stop("c1").unwrap();
+
+        // 준비 감지가 없는 서비스는 처음 나온 주소를 접속 주소로 쓴다
+        pm.start("c2", shell_spec("echo open http://localhost:4000/app/"), None).unwrap();
+        wait_state(&pm, "c2", RunState::Exited);
+        assert_eq!(pm.status("c2").urls, vec!["http://localhost:4000/app/"]);
+        assert!(pm.calls.list("c2").calls.is_empty());
     }
 
     #[test]

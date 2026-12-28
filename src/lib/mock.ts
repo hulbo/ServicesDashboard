@@ -3,7 +3,7 @@
 
 import type { Backend } from './api'
 import { joinArgs } from './args'
-import type { AppSettings, Candidate, LogBatch, LogLine, RuntimeInfo, ScanResult, Service, ServiceStatus, StartError, UpdateProgress, Workspace } from './types'
+import type { AppSettings, CallDetail, Candidate, LogBatch, LogLine, RuntimeInfo, ScanResult, Service, ServiceStatus, StartError, UpdateProgress, Workspace } from './types'
 import { STREAM_ERR, STREAM_OUT, STREAM_SYS, isActive } from './types'
 
 const sample: Workspace = {
@@ -194,6 +194,31 @@ function mockScan(root: string): ScanResult {
   }
 }
 
+function sampleCalls(captured: boolean): CallDetail[] {
+  const json: [string, string][] = [['Content-Type', 'application/json']]
+  const make = (id: number, method: string, target: string, status: number, ms: number, req: string, res: string): CallDetail => ({
+    id,
+    at: Date.now() - (10 - id) * 4000,
+    source: captured ? 'captured' : 'log',
+    method: captured ? method : null,
+    target,
+    port: 8080,
+    status: captured ? status : null,
+    durationMs: captured ? ms : null,
+    error: null,
+    reqHeaders: captured ? [['Host', 'localhost:8080'], ['Cookie', 'SESSION=preview'], ...(req ? json : [])] : [],
+    reqBody: { text: captured ? req : '', size: captured ? req.length : 0, truncated: false },
+    resHeaders: captured ? json : [],
+    resBody: { text: captured ? res : '', size: captured ? res.length : 0, truncated: false },
+  })
+  return [
+    make(4, 'GET', '/api/orders?page=1&status=READY&name=%ED%99%8D%EA%B8%B8%EB%8F%99', 200, 42, '', '{"total":2,"items":[{"id":1,"name":"홍길동"},{"id":2,"name":"김철수"}]}'),
+    make(3, 'POST', '/api/orders', 400, 12, '{"name":"","qty":3}', '{"message":"이름을 입력하세요"}'),
+    make(2, 'POST', '/api/auth/login', 200, 180, '{"id":"user01","password":"preview"}', '{"ok":true}'),
+    make(1, 'GET', '/api/codes/region', 500, 7, '', '{"message":"500 INTERNAL_SERVER_ERROR"}'),
+  ]
+}
+
 export function createMockBackend(): Backend {
   let workspace: Workspace = structuredClone(sample)
   const statuses = new Map<string, ServiceStatus>()
@@ -300,6 +325,22 @@ export function createMockBackend(): Backend {
       emitState({ ...(statuses.get(id) ?? blank(id)), state: 'failed', error })
       errorListeners.forEach((cb) => cb({ id, name: svc.name, error }))
     }
+  }
+
+  // 최근 호출 (미리보기용 예시)
+  const calls = new Map<string, CallDetail[]>()
+  const callListeners = new Set<(ids: string[]) => void>()
+  const capturingPort = (id: string) => {
+    const svc = workspace.services.find((s) => s.id === id)
+    return svc?.capture?.enabled && statuses.get(id)?.state === 'running' ? (svc.capture.port ?? svc.ports?.[0] ?? 8080) : null
+  }
+  const mockCalls = (id: string): CallDetail[] => {
+    let list = calls.get(id)
+    if (!list) {
+      list = statuses.get(id)?.state === 'running' ? sampleCalls(capturingPort(id) !== null) : []
+      if (list.length) calls.set(id, list)
+    }
+    return list
   }
 
   const blank = (id: string): ServiceStatus => ({
@@ -441,6 +482,47 @@ export function createMockBackend(): Backend {
     getLogs: async (id) => [...(logs.get(id) ?? [])],
     clearLogs: async (id) => {
       logs.set(id, [])
+    },
+    calls: async (id) => ({
+      calls: mockCalls(id).map(({ reqHeaders: _q, reqBody: _b, resHeaders: _s, resBody: _r, ...summary }) => summary),
+      capturing: capturingPort(id),
+    }),
+    callDetail: async (id, callId) => {
+      const c = mockCalls(id).find((x) => x.id === callId)
+      if (!c) throw new Error('이미 지워진 호출입니다.')
+      return structuredClone(c)
+    },
+    callSend: async (id, req) => {
+      await new Promise((r) => setTimeout(r, 300))
+      const list = mockCalls(id)
+      const from = list.find((c) => c.id === req.from)
+      const text = req.body ?? from?.reqBody.text ?? ''
+      const call: CallDetail = {
+        id: Math.max(0, ...list.map((c) => c.id)) + 1,
+        at: Date.now(),
+        source: 'replay',
+        method: req.method,
+        target: req.target,
+        port: req.port,
+        status: 200,
+        durationMs: 31,
+        error: null,
+        reqHeaders: req.headers,
+        reqBody: { text, size: text.length, truncated: false },
+        resHeaders: [['Content-Type', 'application/json']],
+        resBody: { text: '{"preview":true}', size: 16, truncated: false },
+      }
+      list.unshift(call)
+      callListeners.forEach((cb) => cb([id]))
+      return structuredClone(call)
+    },
+    clearCalls: async (id) => {
+      calls.set(id, [])
+      callListeners.forEach((cb) => cb([id]))
+    },
+    onCalls: async (cb) => {
+      callListeners.add(cb)
+      return () => callListeners.delete(cb)
     },
     preview: async (svc) => ({ command: fakeCommand(svc), cwd: (svc.cwd ?? '~').replace('${var:ROOT}', 'C:/Project/sample'), env: svc.env ?? {} }),
     portsCheck: async (id) => {

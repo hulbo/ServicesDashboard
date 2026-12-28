@@ -50,6 +50,8 @@ export interface Service {
   dependsOn?: string[]
   autoRestart?: { maxRetries?: number; delaySecs?: number; [extra: string]: unknown }
   debug?: { port?: number; suspend?: boolean; [extra: string]: unknown }
+  /** HTTP 호출의 입력·결과 기록 (Spring Boot) */
+  capture?: { enabled?: boolean; port?: number; [extra: string]: unknown }
   javaMain?: { source?: ClasspathSource; module?: string; classpath?: string[]; rebuild?: RebuildPolicy; [extra: string]: unknown }
   spring?: { profiles?: string[]; [extra: string]: unknown }
   npm?: { script: string; packageManager?: PackageManager; [extra: string]: unknown }
@@ -237,6 +239,59 @@ export interface LogBatch {
   lines: LogLine[]
 }
 
+// ---------- 최근 HTTP 호출 (src-tauri/src/calls.rs)
+
+/** captured: 지나가는 요청을 기록, log: 콘솔 로그에 찍힌 주소, replay: 여기서 다시 호출 */
+export type CallSource = 'captured' | 'log' | 'replay'
+export type HeaderPair = [string, string]
+
+export interface CallSummary {
+  id: number
+  at: number
+  source: CallSource
+  method: string | null
+  /** 경로와 쿼리 (`/api/users?page=1`) */
+  target: string
+  port: number
+  status: number | null
+  durationMs: number | null
+  error: string | null
+}
+
+export interface BodyView {
+  /** 글자로 보여 줄 수 없으면(이미지 등) null */
+  text: string | null
+  size: number
+  /** 커서 앞부분만 보관함 */
+  truncated: boolean
+}
+
+export interface CallDetail extends CallSummary {
+  reqHeaders: HeaderPair[]
+  reqBody: BodyView
+  resHeaders: HeaderPair[]
+  resBody: BodyView
+}
+
+export interface CallList {
+  /** 최근 호출이 앞 */
+  calls: CallSummary[]
+  /** 지금 입력·결과를 기록하고 있는 포트 */
+  capturing: number | null
+}
+
+export interface SendRequest {
+  from: number | null
+  port: number
+  method: string
+  target: string
+  headers: HeaderPair[]
+  /** null이면 `from` 호출의 본문을 그대로 보낸다 */
+  body: string | null
+  /** 가장 최근에 기록한 호출의 로그인 정보로 바꿔 보낸다 */
+  freshAuth: boolean
+}
+
 export interface LaunchPreview {
   command: string
   cwd: string
@@ -263,6 +318,8 @@ export const KIND_LABELS: Record<ServiceKind, string> = {
 
 export const JAVA_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'java-main', 'jar', 'gradle', 'maven']
 export const SPRING_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'jar']
+/** 호출의 입력·결과를 기록할 수 있는 타입 (`--server.port`로 포트를 바꿔 띄운다) */
+export const CAPTURE_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'java-main', 'jar']
 export const NODE_KINDS: ServiceKind[] = ['npm', 'node']
 export const MAVEN_KINDS: ServiceKind[] = ['maven-boot', 'maven']
 export const MAIN_CLASS_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'java-main']

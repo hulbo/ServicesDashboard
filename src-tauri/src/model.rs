@@ -120,6 +120,9 @@ pub struct Service {
     /// '디버그로 시작'할 때 쓰는 설정
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<DebugOpts>,
+    /// HTTP 호출의 입력·결과 기록 (Spring Boot)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureOpts>,
     /// java-main: 클래스패스를 어디서 얻을지
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java_main: Option<JavaMainOpts>,
@@ -217,6 +220,19 @@ pub struct DebugOpts {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOpts {
+    /// 켜면 서버를 안쪽 포트로 띄우고, 원래 포트로 온 요청을 기록하며 넘긴다.
+    #[serde(default)]
+    pub enabled: bool,
+    /// 서버의 원래 포트. 비우면 `--server.port`, 서비스 포트, 지난번에 감지한 포트 순으로 찾는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ClasspathSource {
@@ -281,6 +297,11 @@ impl Service {
     }
     pub fn inject_color(&self) -> bool {
         self.inject.as_ref().and_then(|i| i.color).unwrap_or(true)
+    }
+    /// 호출의 입력·결과를 기록할지. `--server.port`로 포트를 바꿀 수 있는 Spring Boot만 된다.
+    pub fn captures(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.enabled)
+            && matches!(self.kind, ServiceKind::GradleBoot | ServiceKind::MavenBoot | ServiceKind::JavaMain | ServiceKind::Jar)
     }
 }
 

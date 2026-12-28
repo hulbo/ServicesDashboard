@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::calls::{self, CallDetail, CallList, SendRequest};
 use crate::git;
 use crate::importers::{self, ScanContext, ScanResult};
 use crate::javamain;
-use crate::launch::{self, JavaClasspath, LaunchContext, LaunchPreview, LaunchSpec};
+use crate::launch::{self, CapturePorts, JavaClasspath, LaunchContext, LaunchPreview, LaunchSpec};
 use crate::logfile::{self, LogFiles};
 use crate::logs::{LogBatch, LogHub, LogLine, STREAM_SYS};
 use crate::model::{ClasspathSource, Service, ServiceKind, Workspace};
@@ -22,6 +23,8 @@ use crate::watch::{self, ReadySpec};
 pub const EVENT_STATE: &str = "service://state";
 pub const EVENT_LOGS: &str = "service://logs";
 pub const EVENT_START_ERROR: &str = "service://start-error";
+/// 최근 호출이 바뀐 서비스 ID들
+pub const EVENT_CALLS: &str = "service://calls";
 
 /// 의존 서비스 대기가 이 시간을 넘으면 포기한다.
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -99,7 +102,14 @@ impl AppCore {
         guard.clone().unwrap_or_default()
     }
 
-    fn build_spec(&self, ws: &Workspace, svc: &Service, debug: bool, cp: Option<&JavaClasspath>) -> Result<LaunchSpec, String> {
+    fn build_spec(
+        &self,
+        ws: &Workspace,
+        svc: &Service,
+        debug: bool,
+        cp: Option<&JavaClasspath>,
+        capture: Option<CapturePorts>,
+    ) -> Result<LaunchSpec, String> {
         let dir = self.store.workspace_dir();
         let runtimes = self.runtimes(false);
         launch::build(
@@ -110,9 +120,15 @@ impl AppCore {
                 runtimes: &runtimes,
                 debug,
                 java_classpath: cp,
+                capture,
             },
             svc,
         )
+    }
+
+    /// 호출을 기록할 서비스의 원래 포트 (기록하지 않거나 포트를 모르면 None)
+    fn capture_port(&self, ws: &Workspace, svc: &Service) -> Option<u16> {
+        svc.captures().then(|| launch::capture_port(ws, &self.store.workspace_dir(), svc, &self.manager.known_ports(&svc.id))).flatten()
     }
 
     fn classpath_files(&self, id: &str) -> javamain::CacheFiles {
@@ -150,7 +166,7 @@ impl AppCore {
                 if javamain::needs_build(jm.rebuild, &files.classpath, &cwd) {
                     let prep = javamain::prepare_service(svc, &files, &self.store.gradle_classpath_script)
                         .ok_or("준비 단계를 만들 수 없습니다.")?;
-                    let spec = self.build_spec(ws, &prep, false, None)?;
+                    let spec = self.build_spec(ws, &prep, false, None, None)?;
                     let _ = std::fs::remove_file(&files.classpath);
                     self.manager.run_prepare(&svc.id, spec)?;
                     if jm.source == ClasspathSource::Maven {
@@ -209,7 +225,7 @@ impl AppCore {
         let svc = ws.service(id).ok_or_else(|| format!("서비스를 찾을 수 없습니다: {id}"))?;
         let mut wanted = svc.ports.clone();
         wanted.extend(extra.iter().filter(|p| !svc.ports.contains(p)));
-        for p in self.manager.known_ports(id) {
+        for p in self.manager.known_ports(id).into_iter().chain(self.capture_port(&ws, svc)) {
             if !wanted.contains(&p) {
                 wanted.push(p);
             }
@@ -219,7 +235,8 @@ impl AppCore {
         }
         let mut owners = ports::owners(&wanted);
         for o in &mut owners {
-            o.service_id = self.manager.service_owning(o.pid);
+            // 호출을 기록하는 서비스의 포트는 대시보드가 대신 받고 있다
+            o.service_id = self.manager.service_owning(o.pid).or_else(|| self.manager.calls.capturing_on(o.port));
         }
         Ok(owners)
     }
@@ -260,7 +277,20 @@ impl AppCore {
         } else {
             None
         };
-        let prepared = self.build_spec(&ws, svc, debug, cp.as_ref()).and_then(|spec| Ok((spec, self.ready_spec(&ws, svc)?)));
+        let capture = match self.capture_port(&ws, svc) {
+            Some(public) => Some(CapturePorts { public, target: calls::free_port()? }),
+            None => {
+                if svc.captures() {
+                    self.logs.push(
+                        id,
+                        STREAM_SYS,
+                        "⚠ 서버 포트를 몰라 이번에는 호출을 기록하지 않습니다. '호출' 탭에서 포트를 적거나, 한 번 띄워 포트를 감지한 뒤 재시작하세요.".to_string(),
+                    );
+                }
+                None
+            }
+        };
+        let prepared = self.build_spec(&ws, svc, debug, cp.as_ref(), capture).and_then(|spec| Ok((spec, self.ready_spec(&ws, svc)?)));
         let (spec, ready) = match prepared {
             Ok(x) => x,
             Err(e) => {
@@ -589,12 +619,36 @@ pub fn logs_clear(core: Core, id: String) {
     core.logs.clear(&id);
 }
 
+/// 최근 HTTP 호출 목록 (최근이 앞)
+#[tauri::command]
+pub fn calls_list(core: Core, id: String) -> CallList {
+    core.manager.calls.list(&id)
+}
+
+/// 호출 하나의 입력과 결과
+#[tauri::command]
+pub fn call_detail(core: Core, id: String, call: u64) -> Result<CallDetail, String> {
+    core.manager.calls.detail(&id, call)
+}
+
+#[tauri::command]
+pub fn calls_clear(core: Core, id: String) {
+    core.manager.calls.clear(&id);
+}
+
+/// 호출을 (고쳐서) 다시 보내고 그 입력과 결과를 돌려준다. 이 PC의 서버에만 보낸다.
+#[tauri::command]
+pub async fn call_send(core: Core<'_>, id: String, request: SendRequest) -> Result<CallDetail, String> {
+    let core = core.inner().clone();
+    blocking(move || core.manager.calls.send(&id, request)).await
+}
+
 /// 저장 전 편집 중인 서비스로 실제 실행 명령을 미리 계산한다.
 #[tauri::command]
 pub fn launch_preview(core: Core, service: Service) -> Result<LaunchPreview, String> {
     let ws = core.current()?;
     let cp = (service.kind == ServiceKind::JavaMain).then(|| core.preview_classpath(&service));
-    core.build_spec(&ws, &service, false, cp.as_ref()).map(|s| LaunchPreview::from(&s))
+    core.build_spec(&ws, &service, false, cp.as_ref(), None).map(|s| LaunchPreview::from(&s))
 }
 
 #[tauri::command]

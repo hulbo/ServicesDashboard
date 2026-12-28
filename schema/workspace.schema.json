@@ -366,6 +366,22 @@
             }
           }
         },
+        "capture": {
+          "type": "object",
+          "description": "HTTP 호출의 입력·결과 기록 (Spring Boot). 서버를 다른 포트로 띄우고 원래 포트로 온 요청을 기록하며 넘긴다",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "기록 켜기 (기본 false)"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535,
+              "description": "서버의 원래 포트. 비우면 --server.port, ports, 지난번에 감지한 포트 순"
+            }
+          }
+        },
         "javaMain": {
           "type": "object",
           "description": "java-main 클래스패스 설정",

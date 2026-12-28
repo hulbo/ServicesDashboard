@@ -17,7 +17,7 @@ export interface PortConflict {
   id: string
   owners: PortOwner[]
 }
-export type DetailTab = 'console' | 'settings'
+export type DetailTab = 'console' | 'calls' | 'settings'
 
 export interface Toast {
   id: number
@@ -76,6 +76,8 @@ class AppState {
   toasts = $state<Toast[]>([])
   /** 서비스별 로그 변경 카운터. ConsoleView가 이 값을 보고 다시 그린다. */
   logTick = $state<Record<string, number>>({})
+  /** 서비스별 최근 호출 변경 카운터. CallsPanel이 이 값을 보고 다시 읽는다. */
+  callTick = $state<Record<string, number>>({})
   /** 1초마다 갱신되는 현재 시각 (실행 시간 표시용) */
   now = $state(Date.now())
   runtimes = $state<RuntimeInfo[]>([])
@@ -124,6 +126,9 @@ class AppState {
     this.backend = await createBackend()
     await this.backend.onState((s) => this.applyStatus(s))
     await this.backend.onLogs((batches) => this.applyLogs(batches))
+    await this.backend.onCalls((ids) => {
+      for (const id of ids) this.callTick[id] = (this.callTick[id] ?? 0) + 1
+    })
     await this.backend.onStartError((e) => void this.handleStartError(e))
     setInterval(() => {
       if (this.runningCount > 0) this.now = Date.now()
@@ -390,7 +395,9 @@ class AppState {
     this.conflict = null
     if (!c || !kill) return
     try {
-      for (const pid of new Set(c.owners.map((o) => o.pid))) await this.backend.processKill(pid)
+      // 호출을 기록하는 서비스의 포트는 대시보드가 받고 있으므로, 서비스는 PID가 아니라 ID로 멈춘다
+      for (const id of new Set(c.owners.map((o) => o.serviceId))) if (id) await this.backend.stop(id)
+      for (const pid of new Set(c.owners.filter((o) => !o.serviceId).map((o) => o.pid))) await this.backend.processKill(pid)
       // 포트가 실제로 풀릴 때까지 잠시 기다린다
       for (let i = 0; i < 20; i++) {
         if ((await this.backend.portsCheck(c.id)).length === 0) break

@@ -99,6 +99,8 @@ pub fn export(root: &Path, services: &[Service], groups: &[Group], presets: &[Pr
         .map(|s| {
             let mut s = s.clone();
             s.extra.remove("source");
+            // 호출 기록은 각자 켜는 설정이라 팀 공유 파일에 넣지 않는다
+            s.capture = None;
             // 다른 서비스를 가리키는 의존은 내보낸 범위 안의 것만 남긴다
             s.depends_on.retain(|d| ids.contains(d.as_str()));
             s

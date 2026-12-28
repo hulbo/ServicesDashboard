@@ -1,3 +1,4 @@
+mod calls;
 mod commands;
 mod fonts;
 mod git;
@@ -82,6 +83,8 @@ pub fn run() {
             });
             app.manage(core.clone());
             shell::setup_tray(app.handle())?;
+            let calls = core.manager.calls.clone();
+            let handle = app.handle().clone();
 
             // 런타임 감지는 수백 ms~수 초 걸릴 수 있어 미리 해 둔다.
             std::thread::Builder::new().name("runtime-detect".into()).spawn(move || {
@@ -94,6 +97,11 @@ pub fn run() {
                     let batches = logs.take_pending();
                     if !batches.is_empty() {
                         sink.logs(batches);
+                    }
+                    let changed = calls.take_dirty();
+                    if !changed.is_empty() {
+                        use tauri::Emitter;
+                        let _ = handle.emit(commands::EVENT_CALLS, changed);
                     }
                     files.flush_if_due();
                 }
@@ -117,6 +125,10 @@ pub fn run() {
             commands::stop_all,
             commands::logs_get,
             commands::logs_clear,
+            commands::calls_list,
+            commands::call_detail,
+            commands::calls_clear,
+            commands::call_send,
             commands::launch_preview,
             commands::runtimes_detect,
             commands::project_scan,

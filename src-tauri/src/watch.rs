@@ -24,6 +24,11 @@ static SERVER_PORT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CONTEXT_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"context path '([^']*)'").unwrap());
 
+/// 개발 서버가 접속 주소를 알리는 줄
+static ANNOUNCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:local|network)\S*:\s+https?://|\b(?:running|listening|started|available|ready)\b.{0,20}\b(?:at|on)\b.{0,20}https?://").unwrap()
+});
+
 /// Spring Boot 기동 완료
 const SPRING_READY: &[&str] = &[r"Started \S+ in [\d.]+ seconds"];
 /// 흔한 프론트엔드 개발 서버·Node 서버의 준비 메시지
@@ -46,6 +51,8 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
 pub struct Found {
     pub ports: Vec<u16>,
     pub urls: Vec<String>,
+    /// 서버가 자기 주소를 알리는 줄 ("Tomcat started on port …", "Local: http://…"). 요청 로그의 주소와 구분한다.
+    pub announced: bool,
 }
 
 pub fn detect(plain: &str) -> Found {
@@ -64,7 +71,9 @@ pub fn detect(plain: &str) -> Found {
             found.urls.push(url);
         }
     }
+    found.announced = !found.urls.is_empty() && ANNOUNCE.is_match(plain);
     if let Some(c) = SERVER_PORT.captures(plain) {
+        found.announced = true;
         if let Ok(port) = c[1].parse::<u16>() {
             let ctx = CONTEXT_PATH.captures(plain).map(|m| m[1].to_string()).unwrap_or_default();
             let ctx = if ctx.is_empty() || ctx == "/" { "/".to_string() } else { format!("{}/", ctx.trim_end_matches('/')) };
@@ -82,6 +91,14 @@ fn push_unique(v: &mut Vec<u16>, p: u16) {
     if !v.contains(&p) {
         v.push(p);
     }
+}
+
+/// `http://localhost:8080/api/x?y=1` → (8080, "/api/x?y=1")
+pub fn split_local_url(url: &str) -> Option<(u16, &str)> {
+    let rest = url.split_once("://")?.1;
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let port = rest[..slash].rsplit_once(':')?.1.parse().ok()?;
+    Some((port, if slash == rest.len() { "/" } else { &rest[slash..] }))
 }
 
 /// 준비 판정 방법
@@ -168,7 +185,7 @@ pub fn http_ok(url: &str) -> bool {
     for addr in addrs {
         let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else { continue };
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: ServicesDashboard\r\nConnection: close\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n", crate::calls::PROBE_AGENT);
         if s.write_all(req.as_bytes()).is_err() {
             continue;
         }
@@ -197,18 +214,22 @@ mod tests {
     #[test]
     fn detects_urls_and_server_ports() {
         let f = detect("  ➜  Local:   http://localhost:5173/");
-        assert_eq!(f, Found { ports: vec![5173], urls: vec!["http://localhost:5173/".into()] });
+        assert_eq!(f, Found { ports: vec![5173], urls: vec!["http://localhost:5173/".into()], announced: true });
         let f = detect("  ➜  Network: http://192.168.0.10:5173/");
         assert_eq!(f, Found::default(), "외부 IP는 무시");
         let f = detect("Server running at http://0.0.0.0:3000.");
         assert_eq!(f.urls, vec!["http://localhost:3000/"]);
         let f = detect("o.s.b.w.embedded.tomcat.TomcatWebServer  : Tomcat started on port 8080 (http) with context path '/api'");
-        assert_eq!(f, Found { ports: vec![8080], urls: vec!["http://localhost:8080/api/".into()] });
+        assert_eq!(f, Found { ports: vec![8080], urls: vec!["http://localhost:8080/api/".into()], announced: true });
         let f = detect("Tomcat started on port(s): 8081 (http) with context path ''");
         assert_eq!(f.urls, vec!["http://localhost:8081/"]);
         assert_eq!(detect("Netty started on port 9090").ports, vec![9090]);
         assert_eq!(detect("Jetty started on port(s) 8082 (http/1.1)").ports, vec![8082]);
         assert_eq!(detect("nothing here"), Found::default());
+        assert!(detect("Server running at http://localhost:3000/app").announced);
+        assert!(!detect(">>> StopWatch 'http://localhost:3001/api/auth': running time = 5 ns").announced);
+        assert_eq!(split_local_url("http://localhost:3001/api/x?y=1"), Some((3001, "/api/x?y=1")));
+        assert_eq!(split_local_url("http://localhost:3001"), Some((3001, "/")));
     }
 
     #[test]

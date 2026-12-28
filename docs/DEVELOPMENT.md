@@ -60,6 +60,7 @@ src/                       화면 (Svelte 5 + TypeScript)
   lib/reorder.ts           목록 순서 바꾸기·이름순 정렬
   lib/fonts.ts             글꼴 설정 적용(CSS 변수)·콘솔 줄 높이
   lib/update.ts            앱 업데이트 상태 표시·묻는 말
+  lib/calls.ts             호출 화면: 파라미터 나누기·합치기, 다시 보낼 요청 만들기
   lib/components/          ServiceTree, ConsoleView, ServiceForm, ImportPanel, BranchPanel, ...
 src-tauri/src/             백엔드 (Rust, Tauri 2)
   model.rs                 워크스페이스 JSON 모델
@@ -71,6 +72,7 @@ src-tauri/src/             백엔드 (Rust, Tauri 2)
   logs.rs                  링 버퍼, 줄 조립, 인코딩 해석
   logfile.rs               로그 파일 저장·내보내기
   watch.rs                 준비 감지(로그 패턴·포트·HTTP), 포트·URL 감지
+  calls.rs                 최근 HTTP 호출: 원래 포트를 받아 넘기며 기록(Tap), 보관(CallHub), 다시 호출
   ports.rs                 포트 점유 프로세스 조회와 종료
   runtime.rs               JDK·Node·Maven 감지와 버전 별칭 해석
   javamain.rs              java-main 클래스패스 계산·캐시
