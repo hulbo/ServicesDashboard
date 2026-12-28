@@ -38,6 +38,8 @@ write(
   </ExternalSystemSettings>
 </configuration></component>`,
 )
+// 복합 구성 → 실행 프리셋 후보
+write('.run/all.run.xml', '<component name="ProjectRunConfigurationManager"><configuration name="all" type="CompoundRunConfigurationType"><toRun name="covered" type="GradleRunConfiguration" /></configuration></component>')
 
 t.writeSettings()
 // 직접 만들어 둔, 같은 테스트를 실행하는 서비스
@@ -89,13 +91,18 @@ check(
 )
 const byName = (n) => rows.find((r) => r.name === n) ?? {}
 check('IntelliJ 구성은 그대로', await app.evaluate(`[...document.querySelectorAll('.cand input.name')].some(i => i.value === 'covered')`))
-check('테스트 클래스는 기본으로 고르지 않음', rows.every((r) => !r.checked))
+// 처음에는 아무것도 고르지 않는다 (IntelliJ 구성·프리셋 포함): 필요한 것만 골라 더하면 된다
+const checkedCount = () => app.evaluate(`[...document.querySelectorAll('.cand input[type=checkbox]')].filter(b => b.checked).length`)
+check('프리셋 후보도 있음', await app.evaluate(`[...document.querySelectorAll('.cand .pname')].some(p => p.textContent.trim() === 'all')`))
+check('처음에는 아무것도 선택 안 됨', rows.every((r) => !r.checked) && (await checkedCount()) === 0, `체크 ${await checkedCount()}개`)
+check('아래 표시 0개 선택 · 가져오기 버튼 꺼짐', (await footer()).startsWith('0개 선택') && (await app.evaluate(`[...document.querySelectorAll('footer.actions button')].find(b => b.textContent.includes('가져오기'))?.disabled === true`)), await footer())
 check('실행 명령: :apps:api:test --tests 클래스', byName('NewMigTest').cmd?.includes(':apps:api:test --tests com.example.mig.NewMigTest'), byName('NewMigTest').cmd)
 check('고친 때 표시', byName('NewMigTest').when === '방금' && byName('HandTest').when === '2일 전' && byName('OldMigTest').when === '20일 전', rows.map((r) => r.when).join(', '))
 check('같은 테스트를 실행하는 서비스가 있으면 표시', byName('HandTest').badges?.includes('같은 테스트 있음') && !byName('NewMigTest').badges?.includes('같은 테스트 있음'), JSON.stringify(byName('HandTest').badges))
 await app.shot('import-01-tests.png')
 
-// 목록 찾기
+// 목록 찾기 (IntelliJ 구성 하나를 골라 둔 채로)
+await app.evaluate(`[...document.querySelectorAll('.cand')].find(c => c.querySelector('input.name')?.value === 'covered')?.querySelector('input[type=checkbox]').click()`)
 await setQuery('newmig')
 await sleep(200)
 rows = await testRows()

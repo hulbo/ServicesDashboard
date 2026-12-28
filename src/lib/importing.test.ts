@@ -48,7 +48,8 @@ describe('applyImport', () => {
 
   it('변수·그룹을 만들고 이름 충돌을 피한다', () => {
     const ws: Workspace = { name: 'w', groups: [{ id: 'g0', name: 'NPM' }], services: [] }
-    const items = initialItems(ws, scan)
+    const items = initialItems(scan)
+    for (const i of items) i.selected = true
     items[1].profiles = 'prod, qa'
     items[0].script = 'build'
     const r = applyImport(ws, scan, items, 'SHOP', newId)
@@ -65,18 +66,27 @@ describe('applyImport', () => {
     expect(api.source?.key).toBe('b')
   })
 
-  it('이미 가져온 후보는 기본 해제, 선택하면 기존 서비스를 갱신한다', () => {
+  it('처음에는 아무것도 고르지 않는다 (추천 후보·새 후보도)', () => {
+    const items = initialItems(scan)
+    expect(scan.candidates.every((c) => c.recommended)).toBe(true)
+    expect(items.map((i) => i.selected)).toEqual([false, false, false])
+    // 이름·그룹·스크립트·프로파일은 후보 값으로 채운다
+    expect(items.map((i) => [i.name, i.group, i.script ?? null, i.profiles ?? null])).toEqual([
+      ['portal', 'npm', 'dev', null],
+      ['Api', 'server', null, 'local'],
+      ['Api', 'server', null, null],
+    ])
+  })
+
+  it('고른 이미 가져온 후보는 기존 서비스를 갱신한다', () => {
     const ws: Workspace = {
       name: 'w',
       variables: { SHOP: 'c:\\project\\shop\\' },
       groups: [],
       services: [{ id: 'keep', name: '내 포털', type: 'npm', notes: '메모', ports: [3000], npm: { script: 'old' }, source: { kind: 'intellij', root, key: 'a', origin: '' } }],
     }
-    const items = initialItems(ws, scan)
-    expect(items[0].selected).toBe(false)
+    const items = initialItems(scan)
     items[0].selected = true
-    items[1].selected = false
-    items[2].selected = false
     const r = applyImport(ws, scan, items, null, newId)
     expect(r).toEqual({ added: [], updated: ['keep'], presets: [] })
     const s = ws.services[0]
@@ -112,8 +122,8 @@ describe('이름이 같은 다른 프로젝트', () => {
     const ws = prod()
     expect(importedKeys(ws, root).has('a')).toBe(true) // 경로 표기(대소문자·역슬래시·끝 슬래시)는 무시
     expect(importedKeys(ws, other).size).toBe(0)
-    const items = initialItems(ws, scanOther)
-    expect(items[0].selected).toBe(true)
+    const items = initialItems(scanOther)
+    items[0].selected = true
     const r = applyImport(ws, scanOther, items, 'SHOP_GIT', newId, [{ preset: scanOther.presets[0], selected: true }])
     expect(r.updated).toEqual([])
     expect(r.added).toHaveLength(1)
@@ -148,8 +158,8 @@ describe('프리셋 가져오기', () => {
       presets: [{ key: 'p', name: '전체', origin: '', members: ['a', 'b', 'zz'], missing: [] }],
     }
     const ws: Workspace = { name: 'w', groups: [], services: [] }
-    const items = initialItems(ws, scan)
-    items[1].selected = false
+    const items = initialItems(scan)
+    items[0].selected = true
     const r = applyImport(ws, scan, items, null, newId, [{ preset: scan.presets[0], selected: true }])
     expect(r.presets).toEqual(['전체'])
     expect(ws.presets?.[0].services).toEqual([ws.services[0].id]) // 가져온 것만

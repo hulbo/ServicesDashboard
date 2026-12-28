@@ -181,12 +181,14 @@ export function applyImport(
   return out
 }
 
-/** 후보 목록으로 화면용 항목을 만든다. 이미 가져온 후보는 기본 선택하지 않는다. */
-export function initialItems(ws: Workspace, scan: ScanResult): ImportItem[] {
-  const existing = importedKeys(ws, scan.root)
+/**
+ * 후보 목록으로 화면용 항목을 만든다. 처음에는 아무것도 고르지 않는다:
+ * 보통 필요한 몇 개만 더하므로, 미리 골라 두면 전부 해제한 뒤 다시 골라야 한다.
+ */
+export function initialItems(scan: ScanResult): ImportItem[] {
   return scan.candidates.map((c) => ({
     candidate: c,
-    selected: c.recommended && !existing.has(c.key),
+    selected: false,
     name: c.service.name,
     group: c.group ?? '',
     script: c.service.npm?.script,

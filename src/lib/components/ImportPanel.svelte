@@ -56,8 +56,8 @@
     try {
       const result = await app.backend.scanProject(target)
       scan = result
-      items = initialItems(app.workspace, result)
-      presetItems = result.presets.map((preset) => ({ preset, selected: preset.members.length > 0 }))
+      items = initialItems(result)
+      presetItems = result.presets.map((preset) => ({ preset, selected: false }))
       varName = result.suggestedVar
       expanded = {}
       showWarnings = false
