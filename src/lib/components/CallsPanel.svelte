@@ -9,7 +9,7 @@
 
   let { service }: { service: Service } = $props()
 
-  let list = $state<CallList>({ calls: [], capturing: null })
+  let list = $state<CallList>({ calls: [], capturing: [], blocked: null })
   let query = $state('')
   let selectedId = $state<number | null>(null)
   let detail = $state<CallDetail | null>(null)
@@ -17,29 +17,20 @@
   let freshAuth = $state(true)
   let sending = $state(false)
   let reveal = $state(false)
-  let portInput = $state('')
 
   const st = $derived(app.statuses[service.id])
   const running = $derived(isActive(st?.state))
   const supported = $derived(CAPTURE_KINDS.includes(service.type))
-  const on = $derived(supported && service.capture?.enabled === true)
-  const capturing = $derived(list.capturing)
+  const on = $derived(supported && service.capture?.enabled !== false)
+  const capturing = $derived(list.capturing.length > 0)
   const shown = $derived(query.trim() ? list.calls.filter((c) => matchesCall(c, query.trim())) : list.calls)
-
-  /** 이미 알고 있는 서버 포트 (백엔드 launch::capture_port와 같은 순서) */
-  const knownPort = $derived.by(() => {
-    const given = [...(service.args ?? [])].reverse().find((a) => a.startsWith('--server.port='))
-    const n = given ? Number(given.slice('--server.port='.length)) : NaN
-    return n || service.capture?.port || service.ports?.[0] || st?.ports?.[0] || null
-  })
 
   // 서비스를 바꾸면 처음부터
   $effect.pre(() => {
     void service.id
     untrack(() => {
-      list = { calls: [], capturing: null }
+      list = { calls: [], capturing: [], blocked: null }
       query = ''
-      portInput = ''
       close()
     })
   })
@@ -128,15 +119,11 @@
     app.toast('success', '복사했습니다.')
   }
 
-  async function setCapture(enabled: boolean, restart: boolean) {
-    const capture = { ...($state.snapshot(service.capture) ?? {}), enabled }
-    const typed = Number(portInput)
-    if (enabled && typed >= 1 && typed <= 65535) capture.port = typed
-    // 로그에서만 알게 된 포트는 다음에 앱을 켰을 때도 쓰도록 적어 둔다
-    else if (enabled && !capture.port && !service.ports?.length && knownPort) capture.port = knownPort
-    const next = { ...($state.snapshot(service) as Service), capture }
-    if (!enabled && !capture.port) delete (next as Partial<Service>).capture
-    if ((await app.updateService(next)) && restart) await app.restart(service.id)
+  function setCapture(enabled: boolean) {
+    const next = $state.snapshot(service) as Service
+    if (enabled) delete next.capture
+    else next.capture = { enabled: false }
+    return app.updateService(next)
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -189,33 +176,29 @@
     <span class="count">{query.trim() ? `${shown.length} / ` : ''}최근 {list.calls.length}건 <span class="faint">(최대 100)</span></span>
     <span class="spacer"></span>
     {#if capturing}
-      <span class="rec" title="{capturing} 포트로 온 요청의 입력과 결과를 기록하고 있습니다"><i></i> 기록 중 :{capturing}</span>
-      {#if on}<button class="link" onclick={() => setCapture(false, false)}>끄기</button>{/if}
+      <span class="rec" title="localhost로 온 요청의 입력과 결과를 기록하고 있습니다 (포트 {list.capturing.join(', ')}). 기록은 메모리에만 둡니다."><i></i> 기록 중</span>
+      <button class="link" onclick={() => setCapture(false)}>끄기</button>
     {/if}
     <button class="icon" title="목록 비우기" disabled={!list.calls.length} onclick={() => { close(); void app.backend.clearCalls(service.id) }}><Icon name="clear" size={14} /></button>
   </div>
 
   {#if !supported}
     <p class="note">콘솔 로그에 찍힌 주소만 모읍니다. 입력·결과 기록은 Spring Boot 서비스에서 켤 수 있습니다.</p>
-  {:else if !on && capturing}
-    <p class="note">
-      <span>기록을 껐습니다. 재시작하면 서버가 {capturing} 포트를 직접 엽니다.</span>
-      <button class="btn" onclick={() => app.restart(service.id)}><Icon name="restart" size={13} /> 재시작</button>
-    </p>
   {:else if !on}
     <div class="note">
       <span>
-        지금은 콘솔 로그에 찍힌 주소만 모읍니다. 로그에는 파라미터·본문·로그인 정보가 없어, 기록을 켜야 <b>입력과 결과</b>를 보고 그대로 다시 호출할 수 있습니다.
-        <span class="faint">켠 동안 이 포트는 이 PC(localhost)에서만 열리고, 기록은 메모리에만 둡니다.</span>
+        호출 기록을 꺼 두어 콘솔 로그에 찍힌 주소만 모읍니다. 로그에는 파라미터·본문·로그인 정보가 없습니다.
+        <span class="faint">기록은 메모리에만 두고 앱을 끄면 사라집니다.</span>
       </span>
-      <label class="port">서버 포트 <input class="mono" inputmode="numeric" bind:value={portInput} placeholder={knownPort ? String(knownPort) : '8080'} /></label>
-      <button class="btn primary" disabled={!knownPort && !Number(portInput)} onclick={() => setCapture(true, running)}>{running ? '기록 켜고 재시작' : '기록 켜기'}</button>
+      <button class="btn primary" onclick={() => setCapture(true)}>기록 켜기</button>
     </div>
-  {:else if !capturing && st?.state === 'running'}
+  {:else if list.blocked}
     <p class="note">
-      <span>기록을 켰습니다. 재시작하면 기록을 시작합니다.</span>
-      <button class="btn" onclick={() => app.restart(service.id)}><Icon name="restart" size={13} /> 재시작</button>
+      <span>{list.blocked.message}</span>
+      {#if list.blocked.restart}<button class="btn primary" onclick={() => app.restart(service.id)}><Icon name="restart" size={13} /> 재시작</button>{/if}
     </p>
+  {:else if !capturing && st?.state === 'running'}
+    <p class="note">기록할 서버 포트를 찾지 못해 콘솔 로그에 찍힌 주소만 모읍니다. 서버가 이 PC 주소로만 열려 있으면(server.address) 기록할 수 없습니다.</p>
   {/if}
 
   <div class="split">
@@ -287,7 +270,7 @@
           </h4>
           {#if detail.error}<p class="error">{detail.error}</p>{/if}
           {#if detail.source === 'log'}
-            <p class="faint">콘솔 로그에서 찾은 주소라 입력과 결과가 없습니다. 위에서 메서드와 파라미터를 채워 호출하면 결과가 여기에 나옵니다.</p>
+            <p class="faint">콘솔 로그에서 찾은 주소라 입력과 결과가 없습니다. {#if capturing}기록을 시작하기 전에 왔거나 localhost를 거치지 않은 호출입니다. {/if}위에서 메서드와 파라미터를 채워 호출하면 결과가 여기에 나옵니다.</p>
           {:else if detail.resBody.text === null}
             <p class="faint">글자가 아닌 내용입니다 ({formatSize(detail.resBody.size)}).</p>
           {:else if detail.resBody.text}
@@ -380,15 +363,6 @@
   }
   .note > span {
     flex: 1 1 320px;
-  }
-  .port {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-  }
-  .port input {
-    width: 64px;
   }
   .split {
     flex: 1;

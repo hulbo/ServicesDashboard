@@ -23,8 +23,15 @@ mod imp {
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    /// (포트, PID) 목록 — LISTEN 상태만
-    fn listeners(family: u32) -> Vec<(u16, u32)> {
+    struct Listener {
+        port: u16,
+        pid: u32,
+        /// 모든 주소(0.0.0.0, ::)로 열었는지
+        any: bool,
+    }
+
+    /// LISTEN 상태만
+    fn listeners(family: u32) -> Vec<Listener> {
         unsafe {
             let mut size: u32 = 0;
             let rc = GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0);
@@ -42,13 +49,14 @@ mod imp {
             let count = read_u32(0) as usize;
             // MIB_TCPROW_OWNER_PID: 6 × u32 (state, localAddr, localPort, remoteAddr, remotePort, pid)
             // MIB_TCP6ROW_OWNER_PID: localAddr[16], scope, localPort, remoteAddr[16], scope, remotePort, state, pid
-            let (row, port_off, pid_off) = if family == AF_INET as u32 { (24, 8, 20) } else { (56, 20, 52) };
+            let (row, addr, port_off, pid_off) = if family == AF_INET as u32 { (24, 4..8, 8, 20) } else { (56, 0..16, 20, 52) };
             (0..count)
                 .map(|i| 4 + i * row)
                 .filter(|base| base + row <= buf.len())
                 .map(|base| {
                     let raw = read_u32(base + port_off) as u16;
-                    (u16::from_be(raw), read_u32(base + pid_off))
+                    let any = buf[base + addr.start..base + addr.end].iter().all(|b| *b == 0);
+                    Listener { port: u16::from_be(raw), pid: read_u32(base + pid_off), any }
                 })
                 .collect()
         }
@@ -75,13 +83,25 @@ mod imp {
     pub fn owners(ports: &[u16]) -> Vec<PortOwner> {
         let mut out: Vec<PortOwner> = Vec::new();
         for family in [AF_INET as u32, AF_INET6 as u32] {
-            for (port, pid) in listeners(family) {
+            for Listener { port, pid, .. } in listeners(family) {
                 if ports.contains(&port) && pid != 0 && !out.iter().any(|o| o.port == port && o.pid == pid) {
                     out.push(PortOwner { port, pid, name: process_name(pid), service_id: None });
                 }
             }
         }
         out.sort_by_key(|o| (o.port, o.pid));
+        out
+    }
+
+    pub fn open_to_all() -> Vec<(u16, u32)> {
+        let mut out: Vec<(u16, u32)> = [AF_INET as u32, AF_INET6 as u32]
+            .into_iter()
+            .flat_map(listeners)
+            .filter(|l| l.any && l.pid != 0)
+            .map(|l| (l.port, l.pid))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
         out
     }
 }
@@ -92,9 +112,14 @@ mod imp {
     pub fn owners(_ports: &[u16]) -> Vec<PortOwner> {
         Vec::new()
     }
+    pub fn open_to_all() -> Vec<(u16, u32)> {
+        Vec::new()
+    }
 }
 
 pub use imp::owners;
+/// 모든 주소(0.0.0.0, ::)로 열려 있는 (포트, PID)
+pub use imp::open_to_all;
 
 /// 프로세스 트리를 강제 종료한다 (`taskkill /T /F`).
 pub fn kill_tree(pid: u32) -> Result<(), String> {
@@ -136,6 +161,10 @@ mod tests {
         let l6 = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port6 = l6.local_addr().unwrap().port();
         assert_eq!(owners(&[port6]).len(), 1, "IPv6 리스너도 찾는다");
+
+        // 모든 주소로 열면 방화벽 창이 뜰 수 있어, Windows가 늘 여는 포트(RPC 135)로 확인한다
+        let open = open_to_all();
+        assert!(open.iter().any(|(p, _)| *p == 135) && !open.iter().any(|(p, _)| *p == port6), "한 주소로만 연 포트는 뺀다: {open:?}");
     }
 
     #[test]

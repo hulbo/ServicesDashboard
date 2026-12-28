@@ -1,6 +1,11 @@
 //! 최근 HTTP 호출: 요청(입력)과 응답(결과)을 기록하고, 같은 내용으로 다시 보낸다.
 //!
-//! 기록 방법: 서버는 안쪽 포트로 띄우고, 원래 포트는 대시보드가 받아 그대로 넘긴다(`Tap`).
+//! 기록 방법(`Tap`): 서버는 모든 주소(0.0.0.0, ::)로 자기 포트를 열고, 대시보드는 같은 포트를
+//! localhost 주소(127.0.0.1, ::1)로만 연다. Windows는 더 정확히 맞는 쪽에 연결을 주므로 localhost로 온
+//! 요청이 대시보드로 오고, 대시보드는 127.0.0.2로 서버에 그대로 넘긴다. 서버의 포트는 바뀌지 않고, 다른 PC에서
+//! 온 요청은 서버로 바로 가며, 대시보드가 포트를 놓으면 그 순간부터 서버가 직접 받는다.
+//! Java는 포트를 독점해 열기 때문에 실행할 때 옵션으로 풀어 둔다(`launch::SHARE_PORT_OPT`).
+//!
 //! 지나가는 바이트는 바꾸지 않고 복사본만 읽는다. HTTP로 읽을 수 없는 연결(https, WebSocket 등)은
 //! 기록만 그만두고 계속 넘긴다.
 //!
@@ -8,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,6 +29,8 @@ use crate::logs::now_millis;
 pub const MAX_CALLS: usize = 100;
 /// 본문은 이 크기까지만 보관한다. 넘는 부분은 크기만 센다.
 const MAX_BODY: usize = 256 * 1024;
+/// 서비스마다 본문을 모두 합쳐 이만큼만 보관한다.
+const MAX_BYTES: usize = 24 * 1024 * 1024;
 /// 헤더가 이보다 길면 HTTP가 아닌 것으로 보고 기록을 그만둔다.
 const MAX_HEAD: usize = 64 * 1024;
 /// 압축을 푼 본문을 화면에 보여 줄 최대 크기
@@ -32,6 +39,10 @@ const MAX_DECODED: u64 = 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// 같은 주소가 로그에 연달아 찍히면 한 번의 호출로 본다.
 const LOG_DEDUPE_MS: u64 = 1000;
+/// 끝난 호출의 주소가 이 안에 로그에 찍히면 그 호출의 로그로 본다.
+const LOG_AFTER_MS: u64 = 1500;
+/// 서버가 모든 주소로 연 포트에, 대시보드가 받는 127.0.0.1을 거치지 않고 붙는 주소
+const SERVER_SIDE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 /// 대시보드가 보내는 준비 확인 요청 (기록하지 않는다)
 pub const PROBE_AGENT: &str = "ServicesDashboard";
 
@@ -145,7 +156,17 @@ pub struct CallList {
     /// 최근 호출이 앞
     pub calls: Vec<CallSummary>,
     /// 지금 입력·결과를 기록하고 있는 포트
-    pub capturing: Option<u16>,
+    pub capturing: Vec<u16>,
+    /// 기록하려 했지만 하지 못하는 이유
+    pub blocked: Option<Blocked>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Blocked {
+    pub message: String,
+    /// 서비스를 재시작하면 기록할 수 있는지
+    pub restart: bool,
 }
 
 /// 다시 호출할 내용
@@ -172,7 +193,15 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or(target)
+}
+
 impl Call {
+    fn bytes(&self) -> usize {
+        self.req_body.bytes.len() + self.res_body.bytes.len()
+    }
+
     fn summary(&self) -> CallSummary {
         CallSummary {
             id: self.id,
@@ -613,33 +642,54 @@ impl Conn {
 type CallSink = Arc<dyn Fn(Call) + Send + Sync>;
 type Sockets = Arc<Mutex<HashMap<u64, [TcpStream; 2]>>>;
 
-/// 원래 포트로 들어온 연결을 서버의 안쪽 포트로 넘기며 기록한다. 버리면(drop) 멈춘다.
+/// `Tap`이 같은 포트를 열고 있을 때 서버에 바로 붙는 주소
+pub fn server_behind(port: u16) -> SocketAddr {
+    (SERVER_SIDE, port).into()
+}
+
+/// localhost로 들어온 연결을 서버로 넘기며 기록한다. 버리면(drop) 열린 연결까지 끊고 멈춘다.
 pub struct Tap {
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
     addrs: Vec<SocketAddr>,
     accepting: Vec<JoinHandle<()>>,
     sockets: Sockets,
 }
 
 impl Tap {
-    /// 이 PC에서만 접속할 수 있게 연다 (127.0.0.1과 ::1). 기록에 로그인 정보가 들어가고,
-    /// 모든 주소로 열면 Windows 방화벽이 대시보드의 허용 여부를 묻기 때문이다.
-    pub fn open(port: u16, target: u16, sink: CallSink) -> std::io::Result<Tap> {
+    /// `port`를 localhost(127.0.0.1과 ::1)로만 열어 `server`로 넘긴다. 서버가 포트를 독점하고 있으면 실패한다.
+    pub fn open(port: u16, server: SocketAddr, sink: CallSink) -> std::io::Result<Tap> {
         let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        let port = v4.local_addr()?.port();
         // IPv6를 끈 PC도 있으므로 실패해도 계속한다
         let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok();
-        let mut tap = Tap { stop: Arc::default(), addrs: Vec::new(), accepting: Vec::new(), sockets: Arc::default() };
+        let muted: Arc<AtomicBool> = Arc::default();
+        let sink: CallSink = {
+            let muted = muted.clone();
+            Arc::new(move |c| {
+                if !muted.load(Ordering::SeqCst) {
+                    sink(c)
+                }
+            })
+        };
+        let mut tap = Tap { stop: Arc::default(), muted, addrs: Vec::new(), accepting: Vec::new(), sockets: Arc::default() };
         for listener in std::iter::once(v4).chain(v6) {
             tap.addrs.push(listener.local_addr()?);
-            let (stop, sockets, sink) = (tap.stop.clone(), tap.sockets.clone(), sink.clone());
+            let (stop, muted, sockets, sink) = (tap.stop.clone(), tap.muted.clone(), tap.sockets.clone(), sink.clone());
             tap.accepting.push(thread::Builder::new().name(format!("tap-{port}")).spawn(move || {
                 for client in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
+                        // 기록만 끄는 것이면, 그 순간에 들어와 있던 연결까지 넘기고 놓는다
+                        if muted.load(Ordering::SeqCst) {
+                            let _ = listener.set_nonblocking(true);
+                            for client in client.into_iter().chain(listener.incoming().map_while(Result::ok)) {
+                                let _ = client.set_nonblocking(false);
+                                relay(client, server, &sockets, &sink);
+                            }
+                        }
                         return;
                     }
                     match client {
-                        Ok(client) => relay(client, port, target, &sockets, &sink),
+                        Ok(client) => relay(client, server, &sockets, &sink),
                         Err(_) => thread::sleep(Duration::from_millis(20)),
                     }
                 }
@@ -648,9 +698,9 @@ impl Tap {
         Ok(tap)
     }
 
-    #[cfg(test)]
-    fn port(&self) -> u16 {
-        self.addrs[0].port()
+    /// 새 연결을 받지 않고 기록도 그만두지만, 이미 열린 연결은 끝날 때까지 넘긴다.
+    pub fn detach(self) {
+        self.muted.store(true, Ordering::SeqCst);
     }
 }
 
@@ -664,6 +714,9 @@ impl Drop for Tap {
         for t in self.accepting.drain(..) {
             let _ = t.join();
         }
+        if self.muted.load(Ordering::SeqCst) {
+            return;
+        }
         for pair in self.sockets.lock().unwrap().values() {
             for s in pair {
                 let _ = s.shutdown(Shutdown::Both);
@@ -672,17 +725,13 @@ impl Drop for Tap {
     }
 }
 
-fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
-        .or_else(|e| TcpStream::connect_timeout(&(Ipv6Addr::LOCALHOST, port).into(), timeout).map_err(|_| e))
-}
-
-fn relay(client: TcpStream, port: u16, target: u16, sockets: &Sockets, sink: &CallSink) {
+fn relay(client: TcpStream, server: SocketAddr, sockets: &Sockets, sink: &CallSink) {
+    let port = server.port();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let (sockets, sink) = (sockets.clone(), sink.clone());
     let _ = thread::Builder::new().name(format!("relay-{port}")).spawn(move || {
         // 서버에 붙지 못하면 연결을 그대로 닫는다 (서버가 죽은 것과 같은 모습)
-        let Ok(server) = connect_local(target, Duration::from_secs(3)) else { return };
+        let Ok(server) = TcpStream::connect_timeout(&server, Duration::from_secs(3)) else { return };
         let _ = client.set_nodelay(true);
         let _ = server.set_nodelay(true);
         let (Ok(client2), Ok(server2), Ok(c3), Ok(s3)) = (client.try_clone(), server.try_clone(), client.try_clone(), server.try_clone())
@@ -736,8 +785,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mut see: impl FnMut(&[u8])) {
 #[derive(Default)]
 struct HubInner {
     calls: HashMap<String, VecDeque<Call>>,
-    /// 기록 중인 서비스: (원래 포트, 서버의 안쪽 포트)
-    capturing: HashMap<String, (u16, u16)>,
+    /// 기록 중인 서비스와 포트
+    capturing: HashMap<String, Vec<u16>>,
+    blocked: HashMap<String, Blocked>,
     dirty: HashSet<String>,
 }
 
@@ -765,9 +815,14 @@ impl CallHub {
         let call_id = call.id;
         let mut inner = self.inner.lock().unwrap();
         let list = inner.calls.entry(id.to_string()).or_default();
+        if call.source != CallSource::Log {
+            // 이 호출을 처리하며 로그에 찍힌 주소는 입력·결과가 있는 이 기록으로 바꾼다
+            list.retain(|c| !(c.source == CallSource::Log && c.at >= call.at && path_of(&c.target) == path_of(&call.target)));
+        }
         list.push_back(call);
-        while list.len() > MAX_CALLS {
-            list.pop_front();
+        let mut bytes: usize = list.iter().map(Call::bytes).sum();
+        while list.len() > MAX_CALLS || (bytes > MAX_BYTES && list.len() > 1) {
+            bytes -= list.pop_front().map_or(0, |c| c.bytes());
         }
         inner.dirty.insert(id.to_string());
         call_id
@@ -780,16 +835,20 @@ impl CallHub {
         }
     }
 
-    /// 콘솔 로그에 찍힌 주소. 기록 중이면 같은 호출이 이미 들어오므로 넣지 않는다.
+    /// 콘솔 로그에 찍힌 주소. 기록한 호출의 로그면 넣지 않는다. 기록 중이어도 localhost를 거치지 않은
+    /// 요청(다른 PC, PC 주소로 넘기는 프록시)은 로그로만 알 수 있다.
     pub fn logged(&self, id: &str, method: Option<String>, port: u16, target: &str) {
         let at = now_millis();
         {
             let inner = self.inner.lock().unwrap();
-            if inner.capturing.contains_key(id) || is_static_path(target) {
+            if is_static_path(target) {
                 return;
             }
-            let same = |c: &Call| c.source == CallSource::Log && c.target == target && c.port == port;
-            if inner.calls.get(id).is_some_and(|l| l.iter().rev().take(10).any(|c| same(c) && at.saturating_sub(c.at) < LOG_DEDUPE_MS)) {
+            let same = |c: &Call| match c.source {
+                CallSource::Log => c.target == target && c.port == port && at.saturating_sub(c.at) < LOG_DEDUPE_MS,
+                _ => path_of(&c.target) == path_of(target) && at <= c.at + c.duration_ms.unwrap_or(0) + LOG_AFTER_MS,
+            };
+            if inner.calls.get(id).is_some_and(|l| l.iter().rev().take(30).any(same)) {
                 return;
             }
         }
@@ -813,25 +872,30 @@ impl CallHub {
         );
     }
 
-    pub fn set_capturing(&self, id: &str, ports: Option<(u16, u16)>) {
+    pub fn set_capturing(&self, id: &str, ports: Vec<u16>, blocked: Option<Blocked>) {
         let mut inner = self.inner.lock().unwrap();
-        match ports {
-            Some(p) => inner.capturing.insert(id.to_string(), p),
-            None => inner.capturing.remove(id),
+        if inner.capturing.get(id).map_or(&[][..], Vec::as_slice) == ports && inner.blocked.get(id) == blocked.as_ref() {
+            return;
+        }
+        inner.capturing.insert(id.to_string(), ports);
+        match blocked {
+            Some(b) => inner.blocked.insert(id.to_string(), b),
+            None => inner.blocked.remove(id),
         };
         inner.dirty.insert(id.to_string());
     }
 
-    /// 이 포트를 대신 받고 있는 서비스
+    /// 이 포트에 끼어들어 기록하고 있는 서비스
     pub fn capturing_on(&self, port: u16) -> Option<String> {
-        self.inner.lock().unwrap().capturing.iter().find(|(_, (p, _))| *p == port).map(|(id, _)| id.clone())
+        self.inner.lock().unwrap().capturing.iter().find(|(_, p)| p.contains(&port)).map(|(id, _)| id.clone())
     }
 
     pub fn list(&self, id: &str) -> CallList {
         let inner = self.inner.lock().unwrap();
         CallList {
             calls: inner.calls.get(id).map(|l| l.iter().rev().map(Call::summary).collect()).unwrap_or_default(),
-            capturing: inner.capturing.get(id).map(|(p, _)| *p),
+            capturing: inner.capturing.get(id).cloned().unwrap_or_default(),
+            blocked: inner.blocked.get(id).cloned(),
         }
     }
 
@@ -861,13 +925,13 @@ impl CallHub {
     }
 
     /// 가장 최근에 기록한 로그인 정보 (헤더마다 마지막으로 보인 값)
-    fn latest_auth(&self, id: &str, port: u16) -> Headers {
+    fn latest_auth(&self, id: &str) -> Headers {
         let inner = self.inner.lock().unwrap();
         let Some(list) = inner.calls.get(id) else { return Vec::new() };
         let seen = |name: &str| {
             list.iter()
                 .rev()
-                .filter(|c| c.source == CallSource::Captured && c.port == port)
+                .filter(|c| c.source == CallSource::Captured)
                 .find_map(|c| c.req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).cloned())
         };
         AUTH_HEADERS.iter().filter_map(|n| seen(n)).collect()
@@ -891,7 +955,7 @@ impl CallHub {
             }
         }
         if req.fresh_auth {
-            for (k, v) in self.latest_auth(id, req.port) {
+            for (k, v) in self.latest_auth(id) {
                 headers.retain(|(h, _)| !h.eq_ignore_ascii_case(&k));
                 headers.push((k, v));
             }
@@ -913,21 +977,27 @@ impl CallHub {
         if header(&headers, "host").is_none() {
             headers.insert(0, ("Host".into(), format!("localhost:{}", req.port)));
         }
+        if header(&headers, "user-agent").is_none() {
+            // 앞단 프록시를 거쳐 돌아온 요청이 한 번 더 기록되지 않게 한다
+            headers.push(("User-Agent".into(), PROBE_AGENT.into()));
+        }
         if !body.is_empty() || !matches!(method.as_str(), "GET" | "HEAD" | "DELETE" | "OPTIONS") {
             headers.push(("Content-Length".into(), body.len().to_string()));
         }
         headers.push(("Connection".into(), "close".into()));
 
         // 기록 중이면 서버로 바로 보낸다 (지나가며 한 번 더 기록되지 않게)
-        let to = self.inner.lock().unwrap().capturing.get(id).filter(|(p, _)| *p == req.port).map_or(req.port, |(_, t)| *t);
-        let call = exchange(req.port, to, &method, &target, &headers, &body);
+        let tapped = self.inner.lock().unwrap().capturing.get(id).is_some_and(|p| p.contains(&req.port));
+        let hosts: &[IpAddr] =
+            if tapped { &[IpAddr::V4(SERVER_SIDE)] } else { &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] };
+        let call = exchange(req.port, hosts, &method, &target, &headers, &body);
         let call_id = self.add(id, call);
         self.detail(id, call_id)
     }
 }
 
 /// 요청 하나를 보내고 응답을 끝까지 읽는다.
-fn exchange(port: u16, to: u16, method: &str, target: &str, headers: &Headers, body: &[u8]) -> Call {
+fn exchange(port: u16, hosts: &[IpAddr], method: &str, target: &str, headers: &Headers, body: &[u8]) -> Call {
     let mut raw = format!("{method} {target} HTTP/1.1\r\n").into_bytes();
     for (k, v) in headers {
         raw.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
@@ -939,7 +1009,10 @@ fn exchange(port: u16, to: u16, method: &str, target: &str, headers: &Headers, b
     conn.request(&raw);
     let began = Instant::now();
     let mut talk = || -> Result<Option<Call>, String> {
-        let mut s = connect_local(to, Duration::from_secs(2)).map_err(|_| format!("{port} 포트에 연결하지 못했습니다. 서비스가 실행 중인지 확인하세요."))?;
+        let mut s = hosts
+            .iter()
+            .find_map(|h| TcpStream::connect_timeout(&(*h, port).into(), Duration::from_secs(2)).ok())
+            .ok_or_else(|| format!("{port} 포트에 연결하지 못했습니다. 서비스가 실행 중인지 확인하세요."))?;
         let _ = s.set_nodelay(true);
         let fail = |e: std::io::Error| format!("요청을 보내지 못했습니다: {e}");
         s.set_write_timeout(Some(SEND_TIMEOUT)).map_err(fail)?;
@@ -1002,14 +1075,6 @@ fn encode_target(target: &str) -> Result<String, String> {
         }
     }
     Ok(out)
-}
-
-/// 비어 있는 로컬 포트 (서버를 띄울 안쪽 포트)
-pub fn free_port() -> Result<u16, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| format!("빈 포트를 찾지 못했습니다: {e}"))
 }
 
 #[cfg(test)]
@@ -1134,6 +1199,33 @@ mod tests {
         assert!(hub.detail("a", 1).unwrap_err().contains("이미 지워진"));
     }
 
+    /// 기록한 호출의 주소가 로그에 찍혀도 한 번만 보이고, 기록하지 못한 호출은 로그로 남는다
+    #[test]
+    fn captured_calls_replace_their_log_lines() {
+        let hub = CallHub::default();
+        let call = |target: &str| drive(format!("GET {target} HTTP/1.1\r\n\r\n").as_bytes(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 99).pop().unwrap();
+        let seen = || hub.list("s").calls.iter().map(|c| (c.source, c.target.clone())).collect::<Vec<_>>();
+        let a = call("/api/a?x=1");
+        hub.logged("s", None, 3001, "/api/a"); // 처리 중에 찍힌 로그
+        hub.logged("s", None, 3001, "/api/other");
+        hub.captured("s", a);
+        hub.logged("s", None, 3001, "/api/a"); // 응답 직후에 찍힌 로그
+        assert_eq!(seen(), [(CallSource::Captured, "/api/a?x=1".to_string()), (CallSource::Log, "/api/other".to_string())]);
+    }
+
+    /// 큰 본문이 이어져도 메모리를 정해진 만큼만 쓴다
+    #[test]
+    fn hub_limits_total_bytes() {
+        let hub = CallHub::default();
+        let body = "x".repeat(MAX_BODY);
+        let res = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {MAX_BODY}\r\n\r\n{body}");
+        let call = drive(b"GET /api/big HTTP/1.1\r\n\r\n", res.as_bytes(), 1 << 20).pop().unwrap();
+        for _ in 0..MAX_CALLS {
+            hub.captured("s", call.clone());
+        }
+        assert_eq!(hub.list("s").calls.len(), MAX_BYTES / MAX_BODY);
+    }
+
     #[test]
     fn finds_method_written_before_url() {
         let m = |l: &str| method_in_log(l, "/api/x");
@@ -1150,7 +1242,8 @@ mod tests {
 
     /// 요청 하나마다 받은 그대로를 돌려주는 서버
     fn echo_server() -> u16 {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        // 진짜 서버처럼 모든 주소로 열면 방화벽 창이 뜰 수 있어, 끼어든 뒤에 쓰는 주소로만 연다
+        let l = TcpListener::bind((SERVER_SIDE, 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         thread::spawn(move || {
             for s in l.incoming() {
@@ -1191,21 +1284,20 @@ mod tests {
 
     #[test]
     fn tap_relays_records_and_resends() {
-        let target = echo_server();
+        let port = echo_server();
         let hub = Arc::new(CallHub::default());
         let sink: CallSink = {
             let hub = hub.clone();
             Arc::new(move |c| hub.captured("s", c))
         };
-        let tap = Tap::open(0, target, sink).unwrap();
-        let port = tap.port();
-        hub.set_capturing("s", Some((port, target)));
+        let tap = Tap::open(port, server_behind(port), sink.clone()).unwrap();
+        hub.set_capturing("s", vec![port], None);
         assert_eq!(hub.capturing_on(port).as_deref(), Some("s"));
 
         let out = ask(port, "POST /api/a HTTP/1.1\r\nHost: localhost\r\nAuthorization: old\r\nContent-Length: 3\r\n\r\nabcGET /api/b HTTP/1.1\r\nAuthorization: new\r\n\r\n");
         assert!(out.contains("POST /api/a auth=old body=abc") && out.contains("GET /api/b auth=new body="), "{out}");
         let list = hub.list("s");
-        assert_eq!(list.capturing, Some(port));
+        assert_eq!(list.capturing, vec![port]);
         assert_eq!(list.calls.iter().map(|c| c.target.as_str()).collect::<Vec<_>>(), ["/api/b", "/api/a"]);
         let first = hub.detail("s", list.calls[1].id).unwrap();
         assert_eq!(text(&first.req_body), "abc");
@@ -1239,14 +1331,25 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         drop(tap);
         assert!(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_err());
-        let again = Tap::open(port, target, Arc::new(|_| {})).expect("같은 포트를 다시 연다");
-        drop((again, idle));
+        drop(idle);
+
+        // 끄기만 하면(detach) 새 연결은 받지 않지만 열려 있던 연결은 끊지 않고, 기록은 하지 않는다
+        let tap = Tap::open(port, server_behind(port), sink).expect("같은 포트를 다시 연다");
+        let mut open = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        tap.detach();
+        assert!(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_err());
+        open.write_all(b"GET /late HTTP/1.1\r\n\r\n").unwrap();
+        let mut buf = [0u8; 256];
+        let n = open.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("GET /late"));
+        assert_eq!(hub.list("s").calls.len(), 4);
     }
 
     #[test]
     fn send_reports_connection_failure_as_result() {
         let hub = CallHub::default();
-        let port = free_port().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let req = SendRequest { from: None, port, method: "GET".into(), target: "/".into(), headers: vec![], body: None, fresh_auth: false };
         let r = hub.send("s", req).unwrap();
         assert!(r.summary.error.unwrap().contains("연결하지 못했습니다"));

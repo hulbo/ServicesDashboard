@@ -51,7 +51,8 @@ export interface Service {
   autoRestart?: { maxRetries?: number; delaySecs?: number; [extra: string]: unknown }
   debug?: { port?: number; suspend?: boolean; [extra: string]: unknown }
   /** HTTP 호출의 입력·결과 기록 (Spring Boot) */
-  capture?: { enabled?: boolean; port?: number; [extra: string]: unknown }
+  /** 호출의 입력·결과 기록. enabled가 false일 때만 끈다 */
+  capture?: { enabled?: boolean; [extra: string]: unknown }
   javaMain?: { source?: ClasspathSource; module?: string; classpath?: string[]; rebuild?: RebuildPolicy; [extra: string]: unknown }
   spring?: { profiles?: string[]; [extra: string]: unknown }
   npm?: { script: string; packageManager?: PackageManager; [extra: string]: unknown }
@@ -277,7 +278,9 @@ export interface CallList {
   /** 최근 호출이 앞 */
   calls: CallSummary[]
   /** 지금 입력·결과를 기록하고 있는 포트 */
-  capturing: number | null
+  capturing: number[]
+  /** 기록하려 했지만 하지 못하는 이유. restart면 재시작하면 기록할 수 있다 */
+  blocked: { message: string; restart: boolean } | null
 }
 
 export interface SendRequest {
@@ -318,7 +321,7 @@ export const KIND_LABELS: Record<ServiceKind, string> = {
 
 export const JAVA_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'java-main', 'jar', 'gradle', 'maven']
 export const SPRING_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'jar']
-/** 호출의 입력·결과를 기록할 수 있는 타입 (`--server.port`로 포트를 바꿔 띄운다) */
+/** 호출의 입력·결과를 기록할 수 있는 타입 (백엔드 Service::can_capture와 같다) */
 export const CAPTURE_KINDS: ServiceKind[] = ['gradle-boot', 'maven-boot', 'java-main', 'jar']
 export const NODE_KINDS: ServiceKind[] = ['npm', 'node']
 export const MAVEN_KINDS: ServiceKind[] = ['maven-boot', 'maven']

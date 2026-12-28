@@ -223,12 +223,9 @@ pub struct DebugOpts {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureOpts {
-    /// 켜면 서버를 안쪽 포트로 띄우고, 원래 포트로 온 요청을 기록하며 넘긴다.
-    #[serde(default)]
-    pub enabled: bool,
-    /// 서버의 원래 포트. 비우면 `--server.port`, 서비스 포트, 지난번에 감지한 포트 순으로 찾는다.
+    /// 기록할지 (기본 켜짐). false면 서버 실행에도 화면에도 끼어들지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
+    pub enabled: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -298,10 +295,13 @@ impl Service {
     pub fn inject_color(&self) -> bool {
         self.inject.as_ref().and_then(|i| i.color).unwrap_or(true)
     }
-    /// 호출의 입력·결과를 기록할지. `--server.port`로 포트를 바꿀 수 있는 Spring Boot만 된다.
+    /// 호출의 입력·결과를 기록할 수 있는 종류인지 (서버를 띄우는 Java)
+    pub fn can_capture(&self) -> bool {
+        matches!(self.kind, ServiceKind::GradleBoot | ServiceKind::MavenBoot | ServiceKind::JavaMain | ServiceKind::Jar)
+    }
+    /// 호출의 입력·결과를 기록할지 (끄지 않았으면 기록한다)
     pub fn captures(&self) -> bool {
-        self.capture.as_ref().is_some_and(|c| c.enabled)
-            && matches!(self.kind, ServiceKind::GradleBoot | ServiceKind::MavenBoot | ServiceKind::JavaMain | ServiceKind::Jar)
+        self.can_capture() && self.capture.as_ref().and_then(|c| c.enabled).unwrap_or(true)
     }
 }
 

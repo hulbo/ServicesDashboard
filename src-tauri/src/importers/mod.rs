@@ -266,7 +266,6 @@ fn preview(c: &mut Candidate, root: &Path, ctx: &ScanContext) {
             runtimes: ctx.runtimes,
             debug: false,
             java_classpath: None,
-            capture: None,
         },
         &c.service,
     );

@@ -72,7 +72,7 @@ src-tauri/src/             백엔드 (Rust, Tauri 2)
   logs.rs                  링 버퍼, 줄 조립, 인코딩 해석
   logfile.rs               로그 파일 저장·내보내기
   watch.rs                 준비 감지(로그 패턴·포트·HTTP), 포트·URL 감지
-  calls.rs                 최근 HTTP 호출: 원래 포트를 받아 넘기며 기록(Tap), 보관(CallHub), 다시 호출
+  calls.rs                 최근 HTTP 호출: 서버 앞에 끼어들어 기록(Tap), 보관(CallHub), 다시 호출
   ports.rs                 포트 점유 프로세스 조회와 종료
   runtime.rs               JDK·Node·Maven 감지와 버전 별칭 해석
   javamain.rs              java-main 클래스패스 계산·캐시

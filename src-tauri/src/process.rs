@@ -1,6 +1,6 @@
 //! 서비스 프로세스 실행·중지·상태 관리.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,17 +11,22 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::calls::{self, CallHub, Tap};
+use crate::calls::{self, Blocked, Call, CallHub, Tap};
 use crate::job::{self, Job};
-use crate::launch::{CapturePorts, LaunchSpec};
+use crate::launch::LaunchSpec;
 use crate::logs::{self, LineAssembler, LogBatch, LogHub, STREAM_ERR, STREAM_OUT, STREAM_SYS};
 use crate::model::OutputEncoding;
+use crate::ports;
 use crate::watch::{self, ReadySpec};
 
 /// 감지한 포트·URL을 이 개수까지만 보관한다.
 const MAX_FOUND: usize = 6;
 /// 같은 포트의 주소는 이 개수까지만 접속 주소로 보여 준다.
 const MAX_URLS_PER_PORT: usize = 2;
+
+/// 서비스가 연 포트를 살피는 간격. 시작하고 1분이 지나면 `CAPTURE_SLOW`번에 한 번만 본다.
+const CAPTURE_TICK: Duration = Duration::from_millis(250);
+const CAPTURE_SLOW: u32 = 8;
 
 /// 줄바꿈 없이 이 시간 동안 출력이 멈추면 남은 내용을 한 줄로 내보낸다.
 const PARTIAL_FLUSH: Duration = Duration::from_millis(150);
@@ -108,13 +113,22 @@ pub struct ProcessManager {
     logs: Arc<LogHub>,
     sink: Arc<dyn EventSink>,
     next_run: AtomicU64,
-    /// 서비스별로 지금까지 감지한 포트 (다음 시작 전 포트 충돌 검사에 쓴다)
+    /// 서비스별로 지금까지 감지한 자기 포트 (다음 시작 전 포트 충돌 검사에 쓴다)
     known_ports: Mutex<HashMap<String, Vec<u16>>>,
     /// java-main 클래스패스 준비(빌드) 중인 프로세스
     preparing: Mutex<HashMap<String, (Arc<Job>, Arc<AtomicBool>)>>,
     pub calls: Arc<CallHub>,
-    /// 호출을 기록하며 넘기는 중인 서비스 (실행 번호와 함께)
-    taps: Mutex<HashMap<String, (u64, Tap)>>,
+    /// 서비스가 연 포트에 끼어들어 호출을 기록하는 중
+    taps: Mutex<HashMap<String, Taps>>,
+    /// 호출 기록을 끈 서비스
+    capture_off: Mutex<HashSet<String>>,
+}
+
+struct Taps {
+    run_id: u64,
+    /// 이 실행이 끝나 더 열지 않는다
+    closed: bool,
+    open: HashMap<u16, Tap>,
 }
 
 /// 준비 단계가 사용자 중지로 끝났을 때 돌려주는 오류 (실패로 알리지 않는다)
@@ -133,6 +147,7 @@ impl ProcessManager {
             preparing: Mutex::new(HashMap::new()),
             calls: Arc::default(),
             taps: Mutex::new(HashMap::new()),
+            capture_off: Mutex::new(HashSet::new()),
         })
     }
 
@@ -369,15 +384,15 @@ impl ProcessManager {
             let me = Arc::clone(self);
             let id = id.to_string();
             let ready = ready.clone();
-            let capture = spec.capture;
-            Arc::new(move |text: &str| me.on_line(&id, run_id, ready.as_ref(), capture, text)) as LineHook
+            let seen = Mutex::new(HashSet::new());
+            Arc::new(move |text: &str| me.on_line(&id, run_id, ready.as_ref(), &seen, text)) as LineHook
         };
         let output_done = self.spawn_output_pump(id, &mut child, spec.encoding, watcher);
         if let Some(r) = ready {
             self.spawn_ready_probe(id, run_id, r);
         }
-        if let Some(c) = spec.capture {
-            self.spawn_tap(id, run_id, c);
+        if let Some(shared) = spec.capture {
+            self.spawn_capture(id, run_id, shared);
         }
 
         let me = Arc::clone(self);
@@ -462,86 +477,167 @@ impl ProcessManager {
         self.statuses.lock().unwrap().get(id).is_some_and(|s| s.run_id == run_id && s.state == RunState::Starting)
     }
 
-    fn is_run(&self, id: &str, run_id: u64) -> bool {
-        self.running.lock().unwrap().get(id).is_some_and(|r| r.run_id == run_id)
+    /// 호출 기록을 켜거나 끈다. 실행 중이면 재시작 없이 바로 적용된다.
+    pub fn set_capture(&self, id: &str, on: bool) {
+        {
+            let mut off = self.capture_off.lock().unwrap();
+            if on {
+                off.remove(id);
+                return;
+            }
+            if !off.insert(id.to_string()) {
+                return;
+            }
+        }
+        let open = {
+            let mut taps = self.taps.lock().unwrap();
+            self.calls.set_capturing(id, Vec::new(), None);
+            taps.get_mut(id).map(|t| std::mem::take(&mut t.open)).unwrap_or_default()
+        };
+        // 처리 중인 요청은 끊지 않는다
+        open.into_values().for_each(Tap::detach);
     }
 
-    /// 서버가 안쪽 포트를 열면 원래 포트를 받아 기록하며 넘기기 시작한다.
-    /// 그 전에는 원래 포트가 닫혀 있어야 준비 확인(포트 응답)이 맞다.
-    fn spawn_tap(self: &Arc<Self>, id: &str, run_id: u64, ports: CapturePorts) {
+    /// 서비스의 프로세스가 연 포트를 살피며 호출을 기록한다. `shared`는 포트 독점을 풀어 띄웠는지.
+    fn spawn_capture(self: &Arc<Self>, id: &str, run_id: u64, shared: bool) {
+        self.taps.lock().unwrap().insert(id.to_string(), Taps { run_id, closed: false, open: HashMap::new() });
         let me = Arc::clone(self);
         let id = id.to_string();
-        let CapturePorts { public, target } = ports;
-        let _ = thread::Builder::new().name(format!("tap-wait-{id}")).spawn(move || {
-            while me.is_run(&id, run_id) {
-                if watch::port_open(public) {
-                    me.logs.push(
-                        &id,
-                        STREAM_SYS,
-                        format!("⚠ 서버가 바꿔 준 포트({target}) 대신 {public} 포트를 직접 열어 호출을 기록하지 못합니다. Spring Boot 서비스인지 확인하세요."),
-                    );
-                    return;
+        let _ = thread::Builder::new().name(format!("capture-{id}")).spawn(move || {
+            // 호출이 지나간 포트. 서버가 여는 포트에는 HTTP가 아닌 것(클러스터 통신 등)도 있다.
+            let http = Arc::new(Mutex::new(HashSet::new()));
+            let (mut tick, mut was_on) = (0u32, false);
+            loop {
+                let job = me.running.lock().unwrap().get(&id).filter(|r| r.run_id == run_id).map(|r| r.job.clone());
+                let Some(job) = job else { return };
+                let on = !me.capture_off.lock().unwrap().contains(&id);
+                if on && (!was_on || tick % CAPTURE_SLOW == 0 || tick < 240 || me.is_starting(&id, run_id)) {
+                    me.tap_ports(&id, run_id, &job, shared, &http);
                 }
-                if !watch::port_open(target) {
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                let sink = {
-                    let (hub, id) = (me.calls.clone(), id.clone());
-                    Arc::new(move |c| hub.captured(&id, c))
-                };
-                match Tap::open(public, target, sink) {
-                    Ok(tap) => {
-                        me.taps.lock().unwrap().insert(id.clone(), (run_id, tap));
-                        me.calls.set_capturing(&id, Some((public, target)));
-                        me.logs.push(&id, STREAM_SYS, format!("● 호출 기록: {public} 포트로 온 요청을 기록하며 서버({target})로 넘깁니다."));
-                        // 그 사이 끝났으면 바로 정리한다
-                        if !me.is_run(&id, run_id) {
-                            me.close_tap(&id, run_id);
-                        }
-                    }
-                    Err(e) => me.logs.push(&id, STREAM_SYS, format!("✕ 호출 기록을 시작하지 못했습니다. {public} 포트를 열 수 없습니다: {e}")),
-                }
-                return;
+                was_on = on;
+                tick = tick.wrapping_add(1).max(1);
+                drop(job);
+                thread::sleep(CAPTURE_TICK);
             }
         });
     }
 
-    fn close_tap(&self, id: &str, run_id: u64) {
-        let tap = {
+    fn tap_ports(self: &Arc<Self>, id: &str, run_id: u64, job: &Job, shared: bool, http: &Arc<Mutex<HashSet<u16>>>) {
+        let ports: Vec<u16> = ports::open_to_all().into_iter().filter(|(_, pid)| job.contains(*pid)).map(|(port, _)| port).collect();
+        let mut taps = self.taps.lock().unwrap();
+        let Some(t) = taps.get_mut(id).filter(|t| t.run_id == run_id && !t.closed) else { return };
+        if self.capture_off.lock().unwrap().contains(id) {
+            return;
+        }
+        let closed: Vec<u16> = t.open.keys().filter(|p| !ports.contains(p)).copied().collect();
+        let closed: Vec<Tap> = closed.iter().filter_map(|p| t.open.remove(p)).collect();
+        let mut failed = None;
+        for port in ports {
+            if t.open.contains_key(&port) {
+                continue;
+            }
+            let sink = {
+                let (me, id, http) = (Arc::clone(self), id.to_string(), Arc::clone(http));
+                Arc::new(move |call: Call| {
+                    if http.lock().unwrap().insert(port) {
+                        me.http_port_found(&id, run_id, port);
+                    }
+                    me.calls.captured(&id, call);
+                })
+            };
+            match Tap::open(port, calls::server_behind(port), sink) {
+                Ok(tap) => {
+                    t.open.insert(port, tap);
+                }
+                Err(e) => failed = Some((port, e)),
+            }
+        }
+        let mut open: Vec<u16> = t.open.keys().copied().collect();
+        open.sort_unstable();
+        let blocked = failed.filter(|_| open.is_empty()).map(|(port, e)| Blocked {
+            restart: !shared,
+            message: if shared {
+                format!("서버의 {port} 포트에 끼어들 수 없어 기록하지 못합니다: {e}")
+            } else {
+                "서버가 기록을 끈 채 시작돼, 재시작해야 기록할 수 있습니다.".into()
+            },
+        });
+        self.calls.set_capturing(id, open, blocked);
+        drop(taps);
+        drop(closed);
+    }
+
+    fn close_taps(&self, id: &str, run_id: u64) {
+        let open = {
             let mut taps = self.taps.lock().unwrap();
-            if taps.get(id).is_some_and(|(r, _)| *r == run_id) { taps.remove(id) } else { None }
+            let Some(t) = taps.get_mut(id).filter(|t| t.run_id == run_id) else { return };
+            t.closed = true;
+            self.calls.set_capturing(id, Vec::new(), None);
+            std::mem::take(&mut t.open)
         };
-        if tap.is_some() {
-            self.calls.set_capturing(id, None);
+        drop(open);
+    }
+
+    /// 다음 시작 전 포트 충돌 검사에 쓸 자기 포트를 기억한다.
+    fn remember_port(&self, id: &str, port: u16) {
+        let mut known = self.known_ports.lock().unwrap();
+        let list = known.entry(id.to_string()).or_default();
+        if !list.contains(&port) {
+            list.push(port);
+        }
+    }
+
+    /// 서비스가 이 포트에서 HTTP를 받는 것을 확인했다. 로그에 포트를 알리지 않는 서버도 접속 주소를 보여 준다.
+    fn http_port_found(&self, id: &str, run_id: u64, port: u16) {
+        self.remember_port(id, port);
+        let updated = {
+            let mut statuses = self.statuses.lock().unwrap();
+            let Some(st) = statuses.get_mut(id).filter(|s| s.run_id == run_id) else { return };
+            let (new_port, new_url) =
+                (!st.ports.contains(&port), !st.urls.iter().any(|u| watch::split_local_url(u).is_some_and(|(p, _)| p == port)));
+            if new_port {
+                st.ports.insert(0, port);
+                st.ports.truncate(MAX_FOUND);
+            }
+            if new_url {
+                st.urls.insert(0, format!("http://localhost:{port}/"));
+                st.urls.truncate(MAX_FOUND);
+            }
+            (new_port || new_url).then(|| st.clone())
+        };
+        if let Some(st) = updated {
+            self.sink.status(&st);
         }
     }
 
     /// 출력 한 줄마다: 준비 신호 확인, 포트·URL 감지
-    fn on_line(&self, id: &str, run_id: u64, ready: Option<&ReadySpec>, capture: Option<CapturePorts>, text: &str) {
+    /// `seen`은 이번 실행에서 이미 확인한, 서버가 직접 알리지 않은 포트.
+    fn on_line(&self, id: &str, run_id: u64, ready: Option<&ReadySpec>, seen: &Mutex<HashSet<u16>>, text: &str) {
         let plain = watch::strip_ansi(text);
         if let Some(spec) = ready {
             if spec.matches(&plain) && self.is_starting(id, run_id) {
                 self.mark_ready(id, run_id, None);
             }
         }
-        let mut found = watch::detect(&plain);
-        if let Some(c) = capture {
-            // "Tomcat started on port 50123": 밖에서 쓰는 포트로 바꿔 보여 준다
-            found.ports.iter_mut().filter(|p| **p == c.target).for_each(|p| *p = c.public);
-            for u in &mut found.urls {
-                *u = u.replacen(&format!(":{}/", c.target), &format!(":{}/", c.public), 1);
-            }
-        }
+        let found = watch::detect(&plain);
         if found.ports.is_empty() && found.urls.is_empty() {
             return;
         }
-        {
-            let mut known = self.known_ports.lock().unwrap();
-            let list = known.entry(id.to_string()).or_default();
-            for p in &found.ports {
-                if !list.contains(p) {
-                    list.push(*p);
+        // 요청 로그에는 앞단(프런트 개발 서버, 프록시)이나 이 서비스가 부르는 서버의 포트도 찍힌다.
+        // 서버가 직접 알린 포트가 아니면 누가 연 포트인지 한 번 확인하고, 자기 포트만 기억한다.
+        let mut ports = Vec::new();
+        for p in found.ports {
+            if found.announced {
+                self.remember_port(id, p);
+                ports.push(p);
+            } else if seen.lock().unwrap().insert(p) {
+                match ports::owners(&[p]).iter().find_map(|o| self.service_owning(o.pid)) {
+                    Some(owner) if owner == id => {
+                        self.remember_port(id, p);
+                        ports.push(p);
+                    }
+                    Some(_) => {}
+                    None => ports.push(p),
                 }
             }
         }
@@ -551,7 +647,7 @@ impl ProcessManager {
             let Some(st) = statuses.get_mut(id).filter(|s| s.run_id == run_id) else { return };
             let is_address = found.announced || st.state == RunState::Starting;
             let mut changed = false;
-            for p in found.ports {
+            for p in ports {
                 if !st.ports.contains(&p) && st.ports.len() < MAX_FOUND {
                     st.ports.push(p);
                     changed = true;
@@ -702,8 +798,8 @@ impl ProcessManager {
             debug_port,
         });
 
-        // 다시 시작할 때 원래 포트를 바로 쓸 수 있게 먼저 놓는다
-        self.close_tap(&id, run_id);
+        // 다시 시작할 때 포트를 바로 쓸 수 있게 먼저 놓는다
+        self.close_taps(&id, run_id);
 
         // 최종 상태를 먼저 기록한 뒤에 실행 목록에서 뺀다. 순서가 반대면 stop()이 돌아온 직후
         // (재시작 등) 상태가 아직 '중지 중'으로 보여 다시 시작하지 않거나, 늦게 온 '중지됨'이 새 실행의 '대기 중'을 덮어쓴다.
@@ -991,6 +1087,7 @@ mod tests {
         let seen: Vec<_> = calls.iter().map(|c| (c.method.as_deref(), c.port, c.target.as_str())).collect();
         assert_eq!(seen, vec![(Some("POST"), 3001, "/api/b"), (None, 3001, "/api/a")]);
         assert_eq!(pm.status("c1").urls, vec!["http://localhost:3001/"]);
+        assert!(pm.known_ports("c1").is_empty(), "로그에만 나온 포트로는 충돌을 검사하지 않는다");
         pm.stop("c1").unwrap();
 
         // 준비 감지가 없는 서비스는 처음 나온 주소를 접속 주소로 쓴다

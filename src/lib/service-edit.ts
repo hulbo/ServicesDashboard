@@ -114,7 +114,11 @@ export function cleanForSave(src: Service): Service {
   }
   if (s.debug && s.debug.suspend !== true) delete s.debug.suspend
   if (!CAPTURE_KINDS.includes(s.type)) delete s.capture
-  else if (s.capture && s.capture.enabled !== true) delete s.capture.enabled
+  else if (s.capture) {
+    if (s.capture.enabled !== false) delete s.capture.enabled
+    // v0.1.16에서 쓰던 값. 이제 서버가 연 포트를 직접 찾는다
+    delete s.capture.port
+  }
   if (s.dependsOn) s.dependsOn = s.dependsOn.filter((d) => d !== s.id)
   if (s.encoding === 'auto') delete s.encoding
   if (typeof s.name === 'string') s.name = s.name.trim() || '이름 없음'

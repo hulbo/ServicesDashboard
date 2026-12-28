@@ -383,16 +383,10 @@
           <span class="label">호출 기록</span>
           <div class="checks">
             <label class="check">
-              <input type="checkbox" checked={draft.capture.enabled === true} onchange={(e) => draft.capture && (draft.capture.enabled = e.currentTarget.checked)} />
+              <input type="checkbox" checked={draft.capture.enabled !== false} onchange={(e) => draft.capture && (draft.capture.enabled = e.currentTarget.checked)} />
               '호출' 탭에 요청의 입력·결과를 기록
             </label>
-            {#if draft.capture.enabled}
-              <div class="inline">
-                <input aria-label="호출 기록 포트" type="number" min="1" max="65535" class="num" value={draft.capture.port ?? ''} placeholder={String(draft.ports?.[0] ?? '자동')} onchange={(e) => draft.capture && (draft.capture.port = e.currentTarget.value ? Number(e.currentTarget.value) : undefined)} />
-                <span class="hint">서버의 원래 포트 (비우면 자동)</span>
-              </div>
-              <p class="hint">서버를 다른 포트(--server.port)로 띄우고, 원래 포트로 온 요청을 대시보드가 기록하며 넘깁니다. 켠 동안 원래 포트는 이 PC(localhost)에서만 열립니다. 기록은 메모리에만 두고 앱을 끄면 사라집니다.</p>
-            {/if}
+            <p class="hint">이 PC에서 localhost로 온 요청을 기록하며 서버로 넘깁니다. 기록은 메모리에만 두고 앱을 끄면 사라집니다. 켜고 끄기는 바로 적용됩니다.</p>
           </div>
         {/if}
 

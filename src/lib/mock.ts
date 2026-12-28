@@ -4,7 +4,7 @@
 import type { Backend } from './api'
 import { joinArgs } from './args'
 import type { AppSettings, CallDetail, Candidate, LogBatch, LogLine, RuntimeInfo, ScanResult, Service, ServiceStatus, StartError, UpdateProgress, Workspace } from './types'
-import { STREAM_ERR, STREAM_OUT, STREAM_SYS, isActive } from './types'
+import { CAPTURE_KINDS, STREAM_ERR, STREAM_OUT, STREAM_SYS, isActive } from './types'
 
 const sample: Workspace = {
   name: 'sample',
@@ -330,14 +330,15 @@ export function createMockBackend(): Backend {
   // 최근 호출 (미리보기용 예시)
   const calls = new Map<string, CallDetail[]>()
   const callListeners = new Set<(ids: string[]) => void>()
-  const capturingPort = (id: string) => {
+  const capturing = (id: string) => {
     const svc = workspace.services.find((s) => s.id === id)
-    return svc?.capture?.enabled && statuses.get(id)?.state === 'running' ? (svc.capture.port ?? svc.ports?.[0] ?? 8080) : null
+    const on = svc && CAPTURE_KINDS.includes(svc.type) && svc.capture?.enabled !== false && statuses.get(id)?.state === 'running'
+    return on ? [svc.ports?.[0] ?? 8080] : []
   }
   const mockCalls = (id: string): CallDetail[] => {
     let list = calls.get(id)
     if (!list) {
-      list = statuses.get(id)?.state === 'running' ? sampleCalls(capturingPort(id) !== null) : []
+      list = statuses.get(id)?.state === 'running' ? sampleCalls(capturing(id).length > 0) : []
       if (list.length) calls.set(id, list)
     }
     return list
@@ -485,7 +486,8 @@ export function createMockBackend(): Backend {
     },
     calls: async (id) => ({
       calls: mockCalls(id).map(({ reqHeaders: _q, reqBody: _b, resHeaders: _s, resBody: _r, ...summary }) => summary),
-      capturing: capturingPort(id),
+      capturing: capturing(id),
+      blocked: null,
     }),
     callDetail: async (id, callId) => {
       const c = mockCalls(id).find((x) => x.id === callId)
